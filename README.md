@@ -23,7 +23,7 @@ Get an API key from your provider's dashboard and put it in `E2B_API_KEY` or in 
 
 ## Setup
 
-1. Build the sandbox template on your provider once. It's Ubuntu 24.04 with Node 24, Bun, the `en_US.UTF-8` locale, Chromium for each Playwright build in `OSBOX_PLAYWRIGHT`, `sshd` and `websocat`, sized at 8 vCPU and 16 GB. Your SSH public key goes in at build time, from `OSBOX_SSH_PUBKEY` or `~/.ssh/osbox.pub`.
+1. Build the sandbox template on your provider once. It's Ubuntu 24.04 with Node 24, Bun, the `en_US.UTF-8` locale, Chromium for each Playwright build in `OSBOX_PLAYWRIGHT`, `poppler-utils` (`pdftotext`, `pdfinfo`, for tests that read generated PDFs), `sshd` and `websocat`, sized at 8 vCPU and 16 GB. Your SSH public key goes in at build time, from `OSBOX_SSH_PUBKEY` or `~/.ssh/osbox.pub`.
 
    ```sh
    ssh-keygen -t ed25519 -N '' -f ~/.ssh/osbox   # if you don't have one yet

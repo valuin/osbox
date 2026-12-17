@@ -1,5 +1,5 @@
 // Rebuilds the E2B / OpenScale `osbox` template (8 vCPU / 16 GB, node 24, bun 1.4.5, the
-// en_US.UTF-8 locale, Chromium for each OSBOX_PLAYWRIGHT build, sshd + websocat).
+// en_US.UTF-8 locale, Chromium for each OSBOX_PLAYWRIGHT build, poppler-utils, sshd + websocat).
 import { Template, defaultBuildLogger } from "e2b";
 
 import { type Config, resolveApiKey, resolveSshPubKey } from "./schema.ts";
@@ -14,7 +14,7 @@ export async function rebuildTemplate(config: Config): Promise<void> {
     .fromUbuntuImage("24.04")
     .setUser("root")
     .runCmd(
-      "for i in 1 2 3 4 5; do apt-get -o Acquire::Retries=3 update && break; sleep 20; done && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates git util-linux openssh-server unzip xz-utils sudo locales && locale-gen en_US.UTF-8",
+      "for i in 1 2 3 4 5; do apt-get -o Acquire::Retries=3 update && break; sleep 20; done && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates git util-linux openssh-server unzip xz-utils sudo locales poppler-utils && locale-gen en_US.UTF-8",
     )
     .runCmd(
       "curl -fsSL https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1 && node -v",
