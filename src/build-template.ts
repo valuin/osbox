@@ -1,5 +1,5 @@
-// Rebuilds the E2B / OpenScale `osbox` template (8 vCPU / 16 GB, node 24, bun 1.4.5, the
-// en_US.UTF-8 locale, Chromium for each OSBOX_PLAYWRIGHT build, sshd + websocat).
+// Rebuilds the E2B / OpenScale `osbox` template (8 vCPU / 16 GB, node 24, bun 1.4.5, stable Rust
+// with clippy and rustfmt, the en_US.UTF-8 locale, Chromium for each OSBOX_PLAYWRIGHT build, sshd + websocat).
 import { Template, defaultBuildLogger } from "e2b";
 
 import { type Config, resolveApiKey, resolveSshPubKey } from "./schema.ts";
@@ -21,6 +21,9 @@ export async function rebuildTemplate(config: Config): Promise<void> {
     )
     .runCmd("curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s bun-v1.4.5 && bun --version")
     .runCmd(
+      "export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo && curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --component clippy,rustfmt --target x86_64-pc-windows-msvc && chmod -R a+rwX /usr/local/rustup /usr/local/cargo && ln -sf /usr/local/cargo/bin/* /usr/local/bin/ && cargo --version",
+    )
+    .runCmd(
       config.OSBOX_PLAYWRIGHT.map(
         (spec) => `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright npx -y ${spec} install --with-deps chromium chromium-headless-shell`,
       ).join(" && ") + " && chmod -R a+rX /ms-playwright",
@@ -32,7 +35,7 @@ export async function rebuildTemplate(config: Config): Promise<void> {
     .runCmd(
       "curl -fsSL -o /usr/local/bin/websocat https://github.com/vi/websocat/releases/download/v1.14.0/websocat.x86_64-unknown-linux-musl && chmod +x /usr/local/bin/websocat && websocat --version",
     )
-    .setEnvs({ PLAYWRIGHT_BROWSERS_PATH: "/ms-playwright" })
+    .setEnvs({ PLAYWRIGHT_BROWSERS_PATH: "/ms-playwright", RUSTUP_HOME: "/usr/local/rustup", CARGO_HOME: "/usr/local/cargo" })
     .setUser("user");
 
   const t0 = Date.now();
