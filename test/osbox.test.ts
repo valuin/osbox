@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { logEvent, shortArgv } from "../src/events.ts";
-import { claimPoolSlot, cmdLease, leaseEnvOf } from "../src/pool.ts";
+import { claimPoolSlot, cmdLease, keepAwake, leaseEnvOf } from "../src/pool.ts";
 import { parseCli, parseConfig, resolveApiKey, resolveSshPubKey, slotNameOf } from "../src/schema.ts";
 import {
   listCachedSlots,
@@ -210,13 +210,49 @@ describe("event log", () => {
     expect(() => logEvent(cacheDir, { kind: "pause", slot: 1, id: "a" })).not.toThrow();
   });
 
-  test("a lease logs its slot, command and how long it held the slot", () => {
+  const noExtend = async () => {};
+
+  test("a lease logs its slot, command and how long it held the slot", async () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "2" });
-    expect(cmdLease(cfg, ["/bin/sh", "-c", "exit 3"])).toBe(3);
+    expect(await cmdLease(cfg, ["/bin/sh", "-c", "exit 3"], noExtend)).toBe(3);
     const [lease, release] = lines(new Date().toISOString().slice(0, 10));
     expect(lease).toMatchObject({ kind: "lease", slot: 1, dedicated: true, argv: ["/bin/sh", "-c", "exit 3"], cwd: process.cwd() });
     expect(release).toMatchObject({ kind: "release", slot: 1, dedicated: true, code: 3 });
     expect(release.ms).toBeGreaterThanOrEqual(0);
+  });
+
+  test("keepAwake extends at once, then on each interval, until stopped", async () => {
+    const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "2" });
+    const slots: number[] = [];
+    const stop = keepAwake(cfg, 2, async (_, slot) => void slots.push(slot), 20);
+    await new Promise((r) => setTimeout(r, 70));
+    stop();
+    const seen = slots.length;
+    await new Promise((r) => setTimeout(r, 50));
+    // Once at the start, then every 20 ms, and nothing after stop.
+    expect(seen).toBeGreaterThanOrEqual(3);
+    expect(slots.length).toBe(seen);
+    expect(new Set(slots)).toEqual(new Set([2]));
+  });
+
+  test("a failed extension is logged and the lease carries on", async () => {
+    const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "1" });
+    const code = await cmdLease(cfg, ["/bin/sh", "-c", "exit 0"], async () => {
+      throw new Error("sandbox not found");
+    });
+    expect(code).toBe(0);
+    const events = lines(new Date().toISOString().slice(0, 10));
+    expect(events.find((e) => e.kind === "extend-failed")).toMatchObject({ slot: 1, error: "Error: sandbox not found" });
+    expect(events.at(-1)).toMatchObject({ kind: "release", code: 0 });
+  });
+
+  test("a signal to the lease goes to its command, and the lease ends when the command does", async () => {
+    const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "1" });
+    const leased = cmdLease(cfg, ["/bin/sh", "-c", "trap 'exit 7' TERM; while :; do sleep 0.05; done"], noExtend);
+    await new Promise((r) => setTimeout(r, 200));
+    process.kill(process.pid, "SIGTERM");
+    expect(await leased).toBe(7);
+    expect(lines(new Date().toISOString().slice(0, 10)).at(-1)).toMatchObject({ kind: "release", code: 7 });
   });
 
   test("long argv words are cut", () => {

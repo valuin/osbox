@@ -32,7 +32,7 @@ async function main(): Promise<number> {
       case "ssh":
         return cmdSsh(config, command.slot, command.args);
       case "lease":
-        return cmdLease(config, command.argv);
+        return await cmdLease(config, command.argv);
       case "exec":
         return await cmdExec(config, command.argv);
       case "route":
