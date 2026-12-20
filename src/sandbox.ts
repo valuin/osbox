@@ -132,6 +132,17 @@ export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
   });
 }
 
+/**
+ * Moves the slot's sandbox timeout to OSBOX_IDLE_MS from now. E2B counts that timeout from the last
+ * resume, and neither SSH traffic nor a running job moves it, so a job that outlives it loses its
+ * connection when the sandbox pauses. Does nothing for a slot with no cached sandbox.
+ */
+export async function extendTimeout(config: Config, slot: SlotNumber): Promise<void> {
+  const cached = readSlotState(config.OSBOX_CACHE_DIR, slotNameOf(config.OSBOX_HOST_PREFIX, slot));
+  if (!cached) return;
+  await Sandbox.setTimeout(cached.id, config.OSBOX_IDLE_MS, { apiKey: resolveApiKey(config), domain: config.E2B_DOMAIN });
+}
+
 async function listLiveSandboxes(config: Config) {
   applyApiEnv(config);
   const paginator = Sandbox.list({ query: { metadata: { role: ROLE_TAG } } });

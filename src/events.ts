@@ -13,7 +13,8 @@ export type OsboxEvent =
   | { kind: "release"; slot: number; dedicated: boolean; ms: number; code: number | null }
   | { kind: "up"; slot: number; how: "resumed" | "created"; id: string; replaced?: string; ms: number }
   | { kind: "down"; slot: number; id: string }
-  | { kind: "pause"; slot: number; id: string };
+  | { kind: "pause"; slot: number; id: string }
+  | { kind: "extend-failed"; slot: number; error: string };
 
 const dayOf = (at: Date): string => at.toISOString().slice(0, 10);
 
