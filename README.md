@@ -93,8 +93,11 @@ When all `OSBOX_MAX_POOL` slots are held, a new lease doesn't wait. It shares sl
 osbox writes one JSON line per pool or sandbox change to `$OSBOX_CACHE_DIR/events/<UTC day>.jsonl` and keeps 30 days:
 
 - `lease` and `release`: the slot, whether the caller got it to itself, the command and folder, and on release how long it held the slot and its exit code.
-- `up`: a slot's sandbox was `resumed`, or `created`, with the id of the sandbox it `replaced`. Wakes of a box that already answers SSH aren't logged.
+- `up` records `warm`, `resumed` or `created` once SSH answers. Its `ms` includes lock and readiness waits. `up-failed` records the last stage and elapsed time.
+- `template` maps a unique `templateVersion` baked into each new image to the provider's `templateId` and `buildId`. OSBox reads the marker during the existing daemon check. Older images have no marker.
 - `down` and `pause` from those commands. A pause the provider does on its own after `OSBOX_IDLE_MS` isn't logged, because osbox never sees it.
+
+Match `runId` and `attemptId` to a caller's `TRACEPARENT` (version 00). OSBox generates IDs when no valid context is supplied and passes them to lease children. `osbox.revision` is checkout HEAD when available, and `osbox.digest` fingerprints the TypeScript source. `release.template` is the configured alias. `cachedSandboxId` and `templateVersion` describe the slot cache at release, which can change during shared use. An absent version is unknown. A lease alone does not prove that its remote command started.
 
 ```sh
 jq -c 'select(.kind == "up")' ~/.cache/osbox/events/*.jsonl   # when each box was resumed or replaced

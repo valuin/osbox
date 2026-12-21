@@ -4,10 +4,10 @@ import { type ChildProcess, spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { logEvent, shortArgv } from "./events.ts";
+import { logEvent, shortArgv, traceparent } from "./events.ts";
 import { cmdUp, extendTimeout } from "./sandbox.ts";
 import { type Config, type SlotNumber, slotNameOf } from "./schema.ts";
-import { type HeldLease, poolLockPath, tryAcquireLease } from "./store.ts";
+import { type HeldLease, poolLockPath, readSlotState, tryAcquireLease } from "./store.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OSBOX_BIN = path.resolve(__dirname, "../bin/osbox");
@@ -35,20 +35,25 @@ export function claimPoolSlot(config: Config): ClaimedSlot {
 function claimLogged(config: Config, argv: string[]): { claimed: ClaimedSlot; release: (code: number | null) => void } {
   const claimed = claimPoolSlot(config);
   const { slot, dedicated } = claimed;
-  const start = Date.now();
+  const start = performance.now();
   logEvent(config.OSBOX_CACHE_DIR, { kind: "lease", slot, dedicated, argv: shortArgv(argv), cwd: process.cwd() });
   let released = false;
   const release = (code: number | null) => {
     if (released) return;
     released = true;
+    const cached = readSlotState(config.OSBOX_CACHE_DIR, slotNameOf(config.OSBOX_HOST_PREFIX, slot));
     claimed.lease?.release();
-    logEvent(config.OSBOX_CACHE_DIR, { kind: "release", slot, dedicated, ms: Date.now() - start, code });
+    logEvent(config.OSBOX_CACHE_DIR, {
+      kind: "release", slot, dedicated, ms: Math.round(performance.now() - start), code,
+      template: config.OSBOX_TEMPLATE, cachedSandboxId: cached?.id, templateVersion: cached?.templateVersion,
+    });
   };
   return { claimed, release };
 }
 
 export function leaseEnvOf(config: Config, claimed: ClaimedSlot): Record<string, string> {
   return {
+    TRACEPARENT: traceparent,
     OSBOX_HOST: slotNameOf(config.OSBOX_HOST_PREFIX, claimed.slot),
     OSBOX_SLOT: String(claimed.slot),
     OSBOX_POOL: config.OSBOX_HOST_PREFIX,

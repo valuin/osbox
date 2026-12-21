@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -219,6 +220,41 @@ describe("event log", () => {
     expect(lease).toMatchObject({ kind: "lease", slot: 1, dedicated: true, argv: ["/bin/sh", "-c", "exit 3"], cwd: process.cwd() });
     expect(release).toMatchObject({ kind: "release", slot: 1, dedicated: true, code: 3 });
     expect(release.ms).toBeGreaterThanOrEqual(0);
+    expect(release.runId).toMatch(/^[a-f0-9]{32}$/);
+    expect(release.attemptId).toMatch(/^[a-f0-9]{16}$/);
+    expect(release.osbox.digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(release).toMatchObject({ runId: lease.runId, attemptId: lease.attemptId, template: "osbox" });
+    expect(release.templateVersion).toBeUndefined();
+  });
+
+  test("up preserves the caller trace across processes, including failed setup", () => {
+    const runId = "1".repeat(32);
+    const attemptId = "2".repeat(16);
+    const env = {
+      OSBOX_CACHE_DIR: cacheDir, OSBOX_KEY_FILE: path.join(cacheDir, "missing"),
+      TRACEPARENT: `00-${runId}-${attemptId}-01`, PATH: `${cacheDir}:${process.env.PATH}`,
+    };
+    const up = (key: string) => spawnSync("node", [path.resolve(import.meta.dir, "../src/osbox.ts"), "up"], {
+      env: { ...env, E2B_API_KEY: key },
+    });
+    expect(up("").status).toBe(1);
+    fs.writeFileSync(path.join(cacheDir, "ssh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const templateVersion = crypto.randomUUID();
+    writeSlotState(cacheDir, "osbox-1", { id: "warm", host: "sandbox", updatedAt: 1, slot: 1, templateVersion });
+    expect(up("fixture-only").status).toBe(0);
+    const events = lines(new Date().toISOString().slice(0, 10));
+    expect(events[0]).toMatchObject({ kind: "up-failed", runId, attemptId, stage: "config" });
+    expect(events[1]).toMatchObject({ kind: "up", how: "warm", runId, attemptId, templateVersion });
+    expect(JSON.stringify(events)).not.toContain("fixture-only");
+  });
+
+  test("a lease identifies the cached image even when the template alias has moved", async () => {
+    const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_TEMPLATE: "new-alias" });
+    const templateVersion = crypto.randomUUID();
+    writeSlotState(cacheDir, "osbox-1", { id: "cached", host: "sandbox", updatedAt: 1, slot: 1, templateVersion });
+    expect(await cmdLease(cfg, ["/bin/sh", "-c", 'test -n "$TRACEPARENT"'], noExtend)).toBe(0);
+    const events = lines(new Date().toISOString().slice(0, 10));
+    expect(events.at(-1)).toMatchObject({ kind: "release", cachedSandboxId: "cached", template: "new-alias", templateVersion });
   });
 
   test("keepAwake extends at once, then on each interval, until stopped", async () => {
