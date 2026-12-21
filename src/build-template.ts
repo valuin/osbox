@@ -1,5 +1,7 @@
 // Rebuilds the E2B / OpenScale `osbox` template (8 vCPU / 16 GB, node 24, bun 1.4.5, stable Rust
 // with clippy and rustfmt, the en_US.UTF-8 locale, Chromium for each OSBOX_PLAYWRIGHT build, sshd + websocat).
+import { randomUUID } from "node:crypto";
+import { logEvent } from "./events.ts";
 import { readFileSync } from "node:fs";
 import { Template, defaultBuildLogger } from "e2b";
 
@@ -11,6 +13,7 @@ export async function rebuildTemplate(config: Config): Promise<void> {
 
   const pubKey = resolveSshPubKey(config);
 
+  const templateVersion = randomUUID();
   const t = Template()
     .fromUbuntuImage("24.04")
     .setUser("root")
@@ -43,6 +46,7 @@ ${readFileSync(new URL("../scripts/osbox-test-pg", import.meta.url), "utf8")}
 PG_SCRIPT
 chmod +x /usr/local/bin/osbox-test-pg`,
     )
+    .runCmd(`echo ${templateVersion} > /etc/osbox-template-version`)
     .setEnvs({ PLAYWRIGHT_BROWSERS_PATH: "/ms-playwright", RUSTUP_HOME: "/usr/local/rustup", CARGO_HOME: "/usr/local/cargo" })
     .setUser("user");
 
@@ -51,6 +55,10 @@ chmod +x /usr/local/bin/osbox-test-pg`,
     cpuCount: 8,
     memoryMB: 16384,
     onBuildLogs: defaultBuildLogger({ minLevel: "info" }),
+  });
+  logEvent(config.OSBOX_CACHE_DIR, {
+    kind: "template", template: config.OSBOX_TEMPLATE, templateVersion,
+    templateId: info.templateId, buildId: info.buildId, ms: Date.now() - t0,
   });
   process.stderr.write(`built ${config.OSBOX_TEMPLATE} in ${Math.round((Date.now() - t0) / 1000)}s: ${JSON.stringify(info)}\n`);
 }

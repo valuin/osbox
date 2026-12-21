@@ -109,10 +109,12 @@ function readNonEmpty(file: string, what: string, readError: string): string {
   return parsed.output;
 }
 
+export const TemplateVersion = v.pipe(v.string(), v.uuid());
 export const SlotStateSchema = v.object({
   id: NonEmpty,
   host: NonEmpty,
   slot: SlotNumber,
+  templateVersion: v.optional(TemplateVersion),
   updatedAt: v.number(),
 });
 export type SlotState = v.InferOutput<typeof SlotStateSchema>;

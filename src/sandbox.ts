@@ -4,9 +4,10 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 
 import { Sandbox } from "e2b";
+import * as v from "valibot";
 
-import { logEvent } from "./events.ts";
-import { type Config, type SlotNumber, type SlotTarget, resolveApiKey, slotNameOf } from "./schema.ts";
+import { logEvent, type OsboxEvent } from "./events.ts";
+import { type Config, type SlotNumber, type SlotTarget, TemplateVersion, resolveApiKey, slotNameOf } from "./schema.ts";
 import {
   listCachedSlots,
   readSlotState,
@@ -42,94 +43,85 @@ function resetSshState(config: Config, name: string): void {
   });
 }
 
-async function ensureDaemons(sbx: Sandbox): Promise<void> {
+async function ensureDaemons(sbx: Sandbox): Promise<string | undefined> {
   await sbx.commands.run(
     "pgrep -x sshd >/dev/null || (sudo mkdir -p /run/sshd && sudo /usr/sbin/sshd)",
     { timeoutMs: 30_000 },
   );
-  const check = await sbx.commands.run("pgrep -x websocat >/dev/null && echo ok || echo no", {
+  const check = await sbx.commands.run("pgrep -x websocat >/dev/null && echo ok || echo no; cat /etc/osbox-template-version 2>/dev/null || true", {
     timeoutMs: 15_000,
   });
-  if (check.stdout.trim() !== "ok") {
+  const [status, version] = check.stdout.trim().split("\n");
+  if (status !== "ok") {
     await sbx.commands.run(
       "nohup websocat --binary -E ws-l:0.0.0.0:8081 tcp:127.0.0.1:22 >/tmp/ws.log 2>&1 </dev/null &",
       { background: true },
     );
   }
+  return v.is(TemplateVersion, version) ? version : undefined;
 }
 
 export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
-  applyApiEnv(config);
   const name = slotNameOf(config.OSBOX_HOST_PREFIX, slot);
-
-  // Fast path: already awake and answering SSH (no API call needed).
-  const fastCached = readSlotState(config.OSBOX_CACHE_DIR, name);
-  if (fastCached && sshAnswers(name)) {
-    process.stderr.write(`${name} is up (${fastCached.id})\n`);
-    return;
+  const start = performance.now();
+  const elapsed = () => Math.round(performance.now() - start);
+  let stage: Extract<OsboxEvent, { kind: "up-failed" }>["stage"] = "config";
+  function ready(how: "warm" | "created" | "resumed", id: string, templateVersion?: string, replaced?: string) {
+    logEvent(config.OSBOX_CACHE_DIR, { kind: "up", slot, how, id, templateVersion, replaced, ms: elapsed() });
+    process.stderr.write(`${name} is up (${id})\n`);
   }
+  try {
+    applyApiEnv(config);
+    stage = "lock";
+    const fast = readSlotState(config.OSBOX_CACHE_DIR, name);
+    if (fast && sshAnswers(name)) return ready("warm", fast.id, fast.templateVersion);
 
-  // Serialize concurrent `up` calls for the same slot so two callers never create two sandboxes.
-  await withLease(upLockPath(config.OSBOX_CACHE_DIR, config.OSBOX_HOST_PREFIX, slot), UP_LOCK_TIMEOUT_MS, async () => {
-    const cached = readSlotState(config.OSBOX_CACHE_DIR, name);
-    if (cached && sshAnswers(name)) {
-      process.stderr.write(`${name} is up (${cached.id})\n`);
-      return;
-    }
+    await withLease(upLockPath(config.OSBOX_CACHE_DIR, config.OSBOX_HOST_PREFIX, slot), UP_LOCK_TIMEOUT_MS, async () => {
+      const cached = readSlotState(config.OSBOX_CACHE_DIR, name);
+      if (cached && sshAnswers(name)) return ready("warm", cached.id, cached.templateVersion);
 
-    const start = Date.now();
-    let sbx: Sandbox | null = null;
-    if (cached) {
-      try {
-        sbx = await Sandbox.connect(cached.id, { timeoutMs: config.OSBOX_IDLE_MS });
-        await ensureDaemons(sbx);
-        writeSlotState(config.OSBOX_CACHE_DIR, name, {
-          id: sbx.sandboxId,
-          host: sbx.getHost(8081),
-          slot,
-          updatedAt: Date.now(),
+      let sbx: Sandbox | null = null;
+      let templateVersion: string | undefined;
+      const remember = (box: Sandbox) => writeSlotState(config.OSBOX_CACHE_DIR, name, {
+        id: box.sandboxId, host: box.getHost(8081), slot, templateVersion, updatedAt: Date.now(),
+      });
+      if (cached) {
+        try {
+          stage = "resume";
+          sbx = await Sandbox.connect(cached.id, { timeoutMs: config.OSBOX_IDLE_MS });
+          stage = "daemons";
+          templateVersion = await ensureDaemons(sbx);
+          remember(sbx);
+        } catch {
+          sbx = null;
+          removeSlotState(config.OSBOX_CACHE_DIR, name);
+        }
+      }
+      const created = !sbx;
+      if (!sbx) {
+        stage = "create";
+        process.stderr.write(`creating ${name} from ${config.OSBOX_TEMPLATE}...\n`);
+        resetSshState(config, name);
+        sbx = await Sandbox.create(config.OSBOX_TEMPLATE, {
+          timeoutMs: config.OSBOX_IDLE_MS,
+          lifecycle: { onTimeout: "pause", autoResume: true },
+          metadata: { role: ROLE_TAG, slot: String(slot), prefix: config.OSBOX_HOST_PREFIX },
         });
-        logEvent(config.OSBOX_CACHE_DIR, { kind: "up", slot, how: "resumed", id: sbx.sandboxId, ms: Date.now() - start });
-      } catch {
-        sbx = null;
-        removeSlotState(config.OSBOX_CACHE_DIR, name);
+        stage = "daemons";
+        templateVersion = await ensureDaemons(sbx);
+        remember(sbx);
       }
-    }
-
-    if (!sbx) {
-      process.stderr.write(`creating ${name} from ${config.OSBOX_TEMPLATE}...\n`);
-      resetSshState(config, name);
-      sbx = await Sandbox.create(config.OSBOX_TEMPLATE, {
-        timeoutMs: config.OSBOX_IDLE_MS,
-        lifecycle: { onTimeout: "pause", autoResume: true },
-        metadata: { role: ROLE_TAG, slot: String(slot), prefix: config.OSBOX_HOST_PREFIX },
-      });
-      await ensureDaemons(sbx);
-      writeSlotState(config.OSBOX_CACHE_DIR, name, {
-        id: sbx.sandboxId,
-        host: sbx.getHost(8081),
-        slot,
-        updatedAt: Date.now(),
-      });
-      logEvent(config.OSBOX_CACHE_DIR, {
-        kind: "up",
-        slot,
-        how: "created",
-        id: sbx.sandboxId,
-        ...(cached ? { replaced: cached.id } : {}),
-        ms: Date.now() - start,
-      });
-    }
-
-    for (let i = 0; i < 40; i++) {
-      if (sshAnswers(name)) {
-        process.stderr.write(`${name} is up (${sbx.sandboxId})\n`);
-        return;
+      stage = "ssh";
+      for (let i = 0; i < 40; i++) {
+        if (sshAnswers(name)) return ready(created ? "created" : "resumed", sbx.sandboxId, templateVersion, created ? cached?.id : undefined);
+        await new Promise((r) => setTimeout(r, 250));
       }
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    throw new Error(`${name} (${sbx.sandboxId}) did not answer SSH`);
-  });
+      throw new Error(`${name} (${sbx.sandboxId}) did not answer SSH`);
+    });
+  } catch (error) {
+    logEvent(config.OSBOX_CACHE_DIR, { kind: "up-failed", slot, stage, ms: elapsed() });
+    throw error;
+  }
 }
 
 /**
