@@ -64,6 +64,12 @@ Get an API key from your provider's dashboard and put it in `E2B_API_KEY` or in 
 
 A slot is `1` to `32`, or its host name (`osbox-3`).
 
+## Local test PostgreSQL
+
+The template includes PostgreSQL 17 binaries. Run `osbox-test-pg` inside a sandbox to initialize or reuse its private cluster as the job user. It checks server identity and version on `127.0.0.1:55432`. Its fixed fixture credentials are for disposable test data only. The image contains no initialized cluster. Each verification run owns its own database names.
+
+For a canary, use a separate host prefix and one slot. Exercise the frozen private install, a native template clone, isolated server tests, checkpoint generation and a browser test with replay disabled. Keep the previous template and routing until that path passes. Existing sandboxes retain the image they were created from.
+
 ## Pooling from your own tool
 
 `osbox lease` is the primitive. It locks the first free slot, runs your command with these set, and unlocks the slot when the command exits, even on Ctrl-C:

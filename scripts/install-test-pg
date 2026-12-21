@@ -1,0 +1,13 @@
+#!/bin/sh
+# Bake only the binaries. No initialized server or credentials in a shared image.
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+key=/usr/share/keyrings/postgresql.asc
+curl --retry 3 -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$key"
+chmod 644 "$key"
+echo "deb [signed-by=$key] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+apt-get -o Acquire::Retries=3 update
+apt-get install -y --no-install-recommends postgresql-common
+echo 'create_main_cluster = false' >> /etc/postgresql-common/createcluster.conf
+apt-get install -y --no-install-recommends postgresql-17
+/usr/lib/postgresql/17/bin/postgres --version
