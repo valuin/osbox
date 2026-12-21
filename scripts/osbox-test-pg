@@ -1,0 +1,20 @@
+#!/bin/sh
+# Opt-in loopback fixture per sandbox. Start as the unprivileged job user.
+set -eu
+umask 077
+export PATH="/usr/lib/postgresql/17/bin:$PATH"
+root="$HOME/.local/state/osbox-test-pg"
+mkdir -p "$root"
+exec 9>"$root/lock"
+flock -w 30 9
+export PGDATA="$root/data" PGHOST=127.0.0.1 PGPORT=55432 PGUSER=simasfin_test PGDATABASE=postgres
+export PGPASSWORD=simasfin_test
+if ! test -f "$PGDATA/PG_VERSION"; then
+  printf '%s\n' "$PGPASSWORD" | initdb --username="$PGUSER" --pwfile=/dev/stdin --auth=scram-sha-256 --locale=C --encoding=UTF8 >/dev/null
+fi
+if ! pg_ctl status >/dev/null; then
+  pg_ctl -l "$root/server.log" -o "-h 127.0.0.1 -p 55432 -k '$root' -c max_connections=256 -c jit=off" -w -t 30 start 9>&-
+fi
+test "$(psql -XAtqc 'show data_directory')" = "$PGDATA"
+psql -XAtqc "select current_setting('server_version_num')::int / 10000" | grep -qx 17
+echo "PostgreSQL 17 ready on loopback"

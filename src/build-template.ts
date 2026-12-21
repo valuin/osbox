@@ -1,5 +1,6 @@
 // Rebuilds the E2B / OpenScale `osbox` template (8 vCPU / 16 GB, node 24, bun 1.4.5, stable Rust
 // with clippy and rustfmt, the en_US.UTF-8 locale, Chromium for each OSBOX_PLAYWRIGHT build, sshd + websocat).
+import { readFileSync } from "node:fs";
 import { Template, defaultBuildLogger } from "e2b";
 
 import { type Config, resolveApiKey, resolveSshPubKey } from "./schema.ts";
@@ -34,6 +35,13 @@ export async function rebuildTemplate(config: Config): Promise<void> {
     )
     .runCmd(
       "curl -fsSL -o /usr/local/bin/websocat https://github.com/vi/websocat/releases/download/v1.14.0/websocat.x86_64-unknown-linux-musl && chmod +x /usr/local/bin/websocat && websocat --version",
+    )
+    .runCmd(readFileSync(new URL("../scripts/install-test-pg", import.meta.url), "utf8"))
+    .runCmd(
+      `cat > /usr/local/bin/osbox-test-pg <<'PG_SCRIPT'
+${readFileSync(new URL("../scripts/osbox-test-pg", import.meta.url), "utf8")}
+PG_SCRIPT
+chmod +x /usr/local/bin/osbox-test-pg`,
     )
     .setEnvs({ PLAYWRIGHT_BROWSERS_PATH: "/ms-playwright", RUSTUP_HOME: "/usr/local/rustup", CARGO_HOME: "/usr/local/cargo" })
     .setUser("user");
