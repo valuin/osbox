@@ -3,12 +3,13 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
-import { Sandbox } from "e2b";
+import { Sandbox, type SandboxInfo, SandboxNotFoundError } from "e2b";
 import * as v from "valibot";
 
 import { logEvent, type OsboxEvent } from "./events.ts";
 import { type Config, type SlotNumber, type SlotTarget, TemplateVersion, resolveApiKey, slotNameOf } from "./schema.ts";
 import {
+  countSharers,
   listCachedSlots,
   readSlotState,
   removeSlotState,
@@ -61,6 +62,33 @@ async function ensureDaemons(sbx: Sandbox): Promise<string | undefined> {
   return v.is(TemplateVersion, version) ? version : undefined;
 }
 
+/** Creates a box for the slot from the template and makes it the slot's own. The caller holds the slot's up lock. */
+async function createBox(config: Config, slot: SlotNumber, onStage: (stage: "create" | "daemons") => void = () => {}): Promise<{ id: string; templateVersion?: string }> {
+  const name = slotNameOf(config.OSBOX_HOST_PREFIX, slot);
+  onStage("create");
+  process.stderr.write(`creating ${name} from ${config.OSBOX_TEMPLATE}...\n`);
+  const sbx = await Sandbox.create(config.OSBOX_TEMPLATE, {
+    timeoutMs: config.OSBOX_IDLE_MS,
+    lifecycle: { onTimeout: "pause", autoResume: true },
+    metadata: { role: ROLE_TAG, slot: String(slot), prefix: config.OSBOX_HOST_PREFIX },
+  });
+  onStage("daemons");
+  const templateVersion = await ensureDaemons(sbx).catch(async (error: unknown) => {
+    // Nothing else knows about this box yet, so it would be left behind.
+    await sbx.kill().catch(() => {});
+    throw error;
+  });
+  resetSshState(config, name);
+  rememberBox(config, slot, sbx, templateVersion);
+  return { id: sbx.sandboxId, templateVersion };
+}
+
+function rememberBox(config: Config, slot: SlotNumber, sbx: Sandbox, templateVersion: string | undefined): void {
+  writeSlotState(config.OSBOX_CACHE_DIR, slotNameOf(config.OSBOX_HOST_PREFIX, slot), {
+    id: sbx.sandboxId, host: sbx.getHost(8081), slot, templateVersion, updatedAt: Date.now(),
+  });
+}
+
 export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
   const name = slotNameOf(config.OSBOX_HOST_PREFIX, slot);
   const start = performance.now();
@@ -80,43 +108,30 @@ export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
       const cached = readSlotState(config.OSBOX_CACHE_DIR, name);
       if (cached && sshAnswers(name)) return ready("warm", cached.id, cached.templateVersion);
 
-      let sbx: Sandbox | null = null;
-      let templateVersion: string | undefined;
-      const remember = (box: Sandbox) => writeSlotState(config.OSBOX_CACHE_DIR, name, {
-        id: box.sandboxId, host: box.getHost(8081), slot, templateVersion, updatedAt: Date.now(),
-      });
+      let box: { id: string; templateVersion?: string } | undefined;
       if (cached) {
         try {
           stage = "resume";
-          sbx = await Sandbox.connect(cached.id, { timeoutMs: config.OSBOX_IDLE_MS });
+          const sbx = await Sandbox.connect(cached.id, { timeoutMs: config.OSBOX_IDLE_MS });
           stage = "daemons";
-          templateVersion = await ensureDaemons(sbx);
-          remember(sbx);
-        } catch {
-          sbx = null;
-          removeSlotState(config.OSBOX_CACHE_DIR, name);
+          box = { id: cached.id, templateVersion: await ensureDaemons(sbx) };
+          rememberBox(config, slot, sbx, box.templateVersion);
+        } catch (error) {
+          // The slot keeps this box until another takes its place: with the provider out of reach,
+          // creating one fails too, and a forgotten box would stay paused with nobody using it.
+          box = undefined;
+          logEvent(config.OSBOX_CACHE_DIR, { kind: "resume-failed", slot, id: cached.id, error: String(error) });
         }
       }
-      const created = !sbx;
-      if (!sbx) {
-        stage = "create";
-        process.stderr.write(`creating ${name} from ${config.OSBOX_TEMPLATE}...\n`);
-        resetSshState(config, name);
-        sbx = await Sandbox.create(config.OSBOX_TEMPLATE, {
-          timeoutMs: config.OSBOX_IDLE_MS,
-          lifecycle: { onTimeout: "pause", autoResume: true },
-          metadata: { role: ROLE_TAG, slot: String(slot), prefix: config.OSBOX_HOST_PREFIX },
-        });
-        stage = "daemons";
-        templateVersion = await ensureDaemons(sbx);
-        remember(sbx);
-      }
+      const created = !box;
+      box ??= await createBox(config, slot, (next) => (stage = next));
+      const { id, templateVersion } = box;
       stage = "ssh";
       for (let i = 0; i < 40; i++) {
-        if (sshAnswers(name)) return ready(created ? "created" : "resumed", sbx.sandboxId, templateVersion, created ? cached?.id : undefined);
+        if (sshAnswers(name)) return ready(created ? "created" : "resumed", id, templateVersion, created ? cached?.id : undefined);
         await new Promise((r) => setTimeout(r, 250));
       }
-      throw new Error(`${name} (${sbx.sandboxId}) did not answer SSH`);
+      throw new Error(`${name} (${id}) did not answer SSH`);
     });
   } catch (error) {
     logEvent(config.OSBOX_CACHE_DIR, { kind: "up-failed", slot, stage, ms: elapsed() });
@@ -135,10 +150,89 @@ export async function extendTimeout(config: Config, slot: SlotNumber): Promise<v
   await Sandbox.setTimeout(cached.id, config.OSBOX_IDLE_MS, { apiKey: resolveApiKey(config), domain: config.E2B_DOMAIN });
 }
 
-async function listLiveSandboxes(config: Config) {
+/** What a lease learns about a slot's box before it uses it. */
+export type Room =
+  /** No box yet, or the provider no longer has it: waking the slot creates a fresh one. */
+  | { kind: "none" }
+  | { kind: "free"; freeMb: number }
+  /** `busy` when something runs in it over SSH. */
+  | { kind: "full"; id: string; freeMb: number; busy: boolean }
+  /** The box did not answer, so waking the slot decides whether it works. */
+  | { kind: "unknown"; error: string };
+
+export type FullBox = Extract<Room, { kind: "full" }>;
+
+/** A dependency install writes tens of thousands of files, so a box can run out of inodes first. */
+const MIN_FREE_INODES = 100_000;
+
+/**
+ * Prints the box's free kilobytes, its free inodes, and how many commands SSH sessions are running.
+ * A command is a child of sshd that is not itself sshd. An idle shared connection has none, and a
+ * process whose session ended belongs to init, so neither keeps a full box from being replaced.
+ */
+export const PROBE = `kb=$(df -Pk / | awk 'NR == 2 { print $4 }')
+inodes=$(df -Pi / | awk 'NR == 2 { print $4 }')
+busy=$(ps -A -o pid= -o ppid= -o comm= | awk '{ up[$1] = $2; ssh[$1] = $3 ~ /^sshd/ } END { for (p in up) if (!ssh[p] && ssh[up[p]]) n++; print n + 0 }')
+echo "$kb $inodes $busy"`;
+
+export function parseRoom(id: string, out: string, minFreeMb: number): Room {
+  const match = /^(\d+) (\d+) (\d+)$/.exec(out.trim());
+  if (!match) return { kind: "unknown", error: `unreadable probe output: ${out.trim().slice(0, 200)}` };
+  const [kb = 0, inodes = 0, busy = 0] = match.slice(1).map(Number);
+  const freeMb = Math.floor(kb / 1024);
+  return freeMb < minFreeMb || inodes < MIN_FREE_INODES ? { kind: "full", id, freeMb, busy: busy > 0 } : { kind: "free", freeMb };
+}
+
+/** Looks at the free disk in the slot's box, resuming it when paused. About 0.1 s on a running box. */
+export async function roomOf(config: Config, slot: SlotNumber): Promise<Room> {
+  const name = slotNameOf(config.OSBOX_HOST_PREFIX, slot);
+  const cached = readSlotState(config.OSBOX_CACHE_DIR, name);
+  if (!cached) return { kind: "none" };
+  try {
+    applyApiEnv(config);
+    const sbx = await Sandbox.connect(cached.id, { timeoutMs: config.OSBOX_IDLE_MS, requestTimeoutMs: 20_000 });
+    const { stdout } = await sbx.commands.run(PROBE, { timeoutMs: 10_000 });
+    return parseRoom(cached.id, stdout, config.OSBOX_MIN_FREE_MB);
+  } catch (error) {
+    if (error instanceof SandboxNotFoundError) {
+      logEvent(config.OSBOX_CACHE_DIR, { kind: "gone", slot, id: cached.id });
+      return { kind: "none" };
+    }
+    logEvent(config.OSBOX_CACHE_DIR, { kind: "probe-failed", slot, error: String(error) });
+    return { kind: "unknown", error: String(error) };
+  }
+}
+
+/**
+ * Gives the slot a fresh box and kills the full one, `full.id`, which only this machine's cache
+ * names. The caller holds the slot. Returns false, leaving the box alone, when a run shares the
+ * slot or no box could be created.
+ */
+export async function replaceBox(config: Config, slot: SlotNumber, full: FullBox): Promise<boolean> {
+  return withLease(upLockPath(config.OSBOX_CACHE_DIR, config.OSBOX_HOST_PREFIX, slot), UP_LOCK_TIMEOUT_MS, async () => {
+    // Sharers mark themselves under this lock, so none can join between this look and the swap.
+    if (countSharers(config.OSBOX_CACHE_DIR, config.OSBOX_HOST_PREFIX, slot) > 0) return false;
+    const event = { kind: "full" as const, slot, id: full.id, freeMb: full.freeMb, busy: full.busy };
+    try {
+      applyApiEnv(config);
+      await createBox(config, slot);
+    } catch (error) {
+      logEvent(config.OSBOX_CACHE_DIR, { ...event, action: "skipped", error: String(error) });
+      return false;
+    }
+    await Sandbox.kill(full.id).catch(() => {});
+    logEvent(config.OSBOX_CACHE_DIR, { ...event, action: "replaced" });
+    return true;
+  });
+}
+
+/** Every osbox box on the account, or only those of `prefix`. */
+async function listLiveSandboxes(config: Config, prefix?: string): Promise<SandboxInfo[]> {
   applyApiEnv(config);
-  const paginator = Sandbox.list({ query: { metadata: { role: ROLE_TAG } } });
-  return await paginator.nextItems();
+  const pages = Sandbox.list({ query: { metadata: { role: ROLE_TAG, ...(prefix && { prefix }) } } });
+  const all: SandboxInfo[] = [];
+  while (pages.hasNext) all.push(...(await pages.nextItems()));
+  return all;
 }
 
 export async function cmdDown(config: Config, target: SlotTarget): Promise<void> {
@@ -163,9 +257,9 @@ export async function cmdDown(config: Config, target: SlotTarget): Promise<void>
     resetSshState(config, name);
   }
 
-  // On `down all`, also sweep any live remote sandboxes with our role tag that weren't in local cache.
+  // On `down all`, also sweep this prefix's sandboxes that weren't in local cache.
   if (target.kind === "all") {
-    const live = await listLiveSandboxes(config);
+    const live = await listLiveSandboxes(config, config.OSBOX_HOST_PREFIX);
     for (const s of live) {
       if (killedIds.has(s.sandboxId)) continue;
       await Sandbox.kill(s.sandboxId).catch(() => {});
@@ -200,11 +294,12 @@ export async function cmdStatus(config: Config): Promise<void> {
     process.stdout.write(`${config.OSBOX_HOST_PREFIX}: no sandboxes\n`);
     return;
   }
-  process.stdout.write("SLOT\tSTATE\tID\n");
+  process.stdout.write("SLOT\tSTATE\tID\tIN USE HERE\n");
   for (const s of live) {
     const prefix = s.metadata?.prefix ?? config.OSBOX_HOST_PREFIX;
     const slot = s.metadata?.slot ?? "?";
-    process.stdout.write(`${prefix}-${slot}\t${s.state}\t${s.sandboxId}\n`);
+    const here = readSlotState(config.OSBOX_CACHE_DIR, `${prefix}-${slot}`)?.id === s.sandboxId;
+    process.stdout.write(`${prefix}-${slot}\t${s.state}\t${s.sandboxId}\t${here ? "yes" : "no"}\n`);
   }
 }
 

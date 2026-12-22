@@ -5,44 +5,93 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { logEvent, shortArgv, traceparent } from "./events.ts";
-import { cmdUp, extendTimeout } from "./sandbox.ts";
+import { cmdUp, extendTimeout, type FullBox, replaceBox, type Room, roomOf } from "./sandbox.ts";
 import { type Config, type SlotNumber, slotNameOf } from "./schema.ts";
-import { type HeldLease, poolLockPath, readSlotState, tryAcquireLease } from "./store.ts";
+import { countSharers, type HeldLease, isHeld, poolLockPath, readSlotState, shareSlot, tryAcquireLease, upLockPath, withLease } from "./store.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OSBOX_BIN = path.resolve(__dirname, "../bin/osbox");
 
+/** The exit code when no box had space, so the command never ran (sysexits' EX_TEMPFAIL). */
+export const NO_ROOM = 75;
+
 export interface ClaimedSlot {
   slot: SlotNumber;
   dedicated: boolean;
-  lease: HeldLease | null;
+  lease: HeldLease;
+  /** Free disk in its box when claimed, when known. */
+  freeMb?: number;
 }
 
-/** Moves a slot's sandbox timeout forward; `extendTimeout` outside tests. */
+/** Moves a slot's sandbox timeout forward. */
 export type Extend = (config: Config, slot: SlotNumber) => Promise<void>;
 
-export function claimPoolSlot(config: Config): ClaimedSlot {
-  for (let i = 1; i <= config.OSBOX_MAX_POOL; i++) {
-    const slot = i as SlotNumber;
-    const lease = tryAcquireLease(poolLockPath(config.OSBOX_CACHE_DIR, config.OSBOX_HOST_PREFIX, slot));
-    if (lease) return { slot, dedicated: true, lease };
+/** What a lease asks of the boxes themselves; `liveBoxes` outside tests. */
+export interface Boxes {
+  extend: Extend;
+  room: (config: Config, slot: SlotNumber) => Promise<Room>;
+  /** Swaps a full box nobody uses for a fresh one; false when it was left alone. */
+  replace: (config: Config, slot: SlotNumber, full: FullBox) => Promise<boolean>;
+}
+const liveBoxes: Boxes = { extend: extendTimeout, room: roomOf, replace: replaceBox };
+
+const freeMbOf = (room: Room): number | undefined => (room.kind === "free" ? room.freeMb : undefined);
+
+/**
+ * Claims the first free slot whose box has disk space. A full box is replaced when nobody uses it
+ * and skipped otherwise. With every slot taken, shares the one with the fewest runs whose box has
+ * space. Undefined when no box has any.
+ */
+export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): Promise<ClaimedSlot | undefined> {
+  const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
+  const slots = Array.from({ length: config.OSBOX_MAX_POOL }, (_, i): SlotNumber => i + 1);
+  const skip = (slot: SlotNumber, { id, freeMb, busy }: FullBox) =>
+    logEvent(cacheDir, { kind: "full", slot, id, freeMb, busy, action: "skipped" });
+
+  for (const slot of slots) {
+    const lease = tryAcquireLease(poolLockPath(cacheDir, prefix, slot));
+    if (!lease) continue;
+    if (countSharers(cacheDir, prefix, slot) === 0) {
+      const room = await boxes.room(config, slot);
+      if (room.kind !== "full") return { slot, dedicated: true, lease, freeMb: freeMbOf(room) };
+      if (room.busy) skip(slot, room);
+      else if (await boxes.replace(config, slot, room)) return { slot, dedicated: true, lease };
+    }
+    lease.release();
   }
-  // Every pool slot is held by a live process: overflow onto slot 1 so the caller can queue or share.
-  return { slot: 1, dedicated: false, lease: null };
+
+  const runs = new Map(slots.map((slot) => [slot, Number(isHeld(poolLockPath(cacheDir, prefix, slot))) + countSharers(cacheDir, prefix, slot)]));
+  for (const slot of slots.toSorted((a, b) => runs.get(a)! - runs.get(b)!)) {
+    // Under the lock a replacement takes, so the box looked at here is the one the run will use.
+    const lease = await withLease(upLockPath(cacheDir, prefix, slot), 120_000, async () => shareSlot(cacheDir, prefix, slot));
+    const room = await boxes.room(config, slot);
+    if (room.kind !== "full") return { slot, dedicated: false, lease, freeMb: freeMbOf(room) };
+    skip(slot, room);
+    lease.release();
+  }
+  return undefined;
 }
 
 /** Claims a slot for `argv` and logs the lease; the returned `release` logs how long it was held. */
-function claimLogged(config: Config, argv: string[]): { claimed: ClaimedSlot; release: (code: number | null) => void } {
-  const claimed = claimPoolSlot(config);
-  const { slot, dedicated } = claimed;
+async function claimLogged(
+  config: Config,
+  argv: string[],
+  boxes: Boxes,
+): Promise<{ claimed: ClaimedSlot; release: (code: number | null) => void } | undefined> {
+  const claimed = await claimPoolSlot(config, boxes);
+  if (!claimed) {
+    process.stderr.write(`osbox: every box in the pool is full (under ${config.OSBOX_MIN_FREE_MB} MB free) and in use, so the command did not run\n`);
+    return undefined;
+  }
+  const { slot, dedicated, freeMb } = claimed;
   const start = performance.now();
-  logEvent(config.OSBOX_CACHE_DIR, { kind: "lease", slot, dedicated, argv: shortArgv(argv), cwd: process.cwd() });
+  logEvent(config.OSBOX_CACHE_DIR, { kind: "lease", slot, dedicated, freeMb, argv: shortArgv(argv), cwd: process.cwd() });
   let released = false;
   const release = (code: number | null) => {
     if (released) return;
     released = true;
     const cached = readSlotState(config.OSBOX_CACHE_DIR, slotNameOf(config.OSBOX_HOST_PREFIX, slot));
-    claimed.lease?.release();
+    claimed.lease.release();
     logEvent(config.OSBOX_CACHE_DIR, {
       kind: "release", slot, dedicated, ms: Math.round(performance.now() - start), code,
       template: config.OSBOX_TEMPLATE, cachedSandboxId: cached?.id, templateVersion: cached?.templateVersion,
@@ -141,14 +190,16 @@ async function runHeld(
 }
 
 /** Claims a pool slot, runs `argv` with OSBOX_* env vars set, and releases the lease on exit. */
-export async function cmdLease(config: Config, argv: string[], extend: Extend = extendTimeout): Promise<number> {
+export async function cmdLease(config: Config, argv: string[], boxes: Boxes = liveBoxes): Promise<number> {
   const [bin, ...args] = argv;
   if (!bin) return 2;
-  const { claimed, release } = claimLogged(config, argv);
+  const lease = await claimLogged(config, argv, boxes);
+  if (!lease) return NO_ROOM;
+  const { claimed, release } = lease;
   const { detach, setChild } = attachReleaseSignals(release);
   let code: number | null = null;
   try {
-    code = await runHeld(config, claimed.slot, setChild, extend, bin, args, { ...process.env, ...leaseEnvOf(config, claimed) });
+    code = await runHeld(config, claimed.slot, setChild, boxes.extend, bin, args, { ...process.env, ...leaseEnvOf(config, claimed) });
     return code;
   } finally {
     detach();
@@ -160,7 +211,9 @@ const shq = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
 
 /** Claims a pool slot, wakes/creates it, runs `argv` remotely over SSH (preserving argv boundaries), and releases the lease. */
 export async function cmdExec(config: Config, argv: string[]): Promise<number> {
-  const { claimed, release } = claimLogged(config, argv);
+  const lease = await claimLogged(config, argv, liveBoxes);
+  if (!lease) return NO_ROOM;
+  const { claimed, release } = lease;
   const { detach, setChild } = attachReleaseSignals(release);
   let code: number | null = null;
   try {

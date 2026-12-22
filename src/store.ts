@@ -158,3 +158,36 @@ export function poolLockPath(cacheDir: string, prefix: string, slot: SlotNumber)
 export function upLockPath(cacheDir: string, prefix: string, slot: SlotNumber): string {
   return path.join(cacheDir, "locks", `${slotNameOf(prefix, slot)}.up.lock`);
 }
+
+const sharePrefix = (prefix: string, slot: SlotNumber): string => `${slotNameOf(prefix, slot)}.share.`;
+
+/** Marks this process as one of the slot's sharers until the returned lease is released. */
+export function shareSlot(cacheDir: string, prefix: string, slot: SlotNumber): HeldLease {
+  const lease = tryAcquireLease(path.join(cacheDir, "locks", `${sharePrefix(prefix, slot)}${process.pid}-${crypto.randomBytes(4).toString("hex")}`));
+  if (!lease) throw new Error("could not mark the slot as shared");
+  return lease;
+}
+
+/** How many live processes share the slot without holding it; marks of dead ones are removed. */
+export function countSharers(cacheDir: string, prefix: string, slot: SlotNumber): number {
+  const dir = path.join(cacheDir, "locks");
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  const start = sharePrefix(prefix, slot);
+  return names.filter((name) => {
+    if (!name.startsWith(start)) return false;
+    if (pidAlive(Number(name.slice(start.length).split("-")[0]))) return true;
+    fs.rmSync(path.join(dir, name), { force: true });
+    return false;
+  }).length;
+}
+
+/** Whether a live process holds the lease at `lockPath`. */
+export function isHeld(lockPath: string): boolean {
+  const lease = readJson(lockPath, LeaseSchema);
+  return lease !== null && pidAlive(lease.pid);
+}
