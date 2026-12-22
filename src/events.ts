@@ -43,6 +43,7 @@ export type OsboxEvent =
   | { kind: "extend-failed"; slot: number; error: string }
   | { kind: "resume-failed"; slot: number; id: string; error: string }
   | { kind: "gone"; slot: number; id: string }
+  | { kind: "pausing"; slot: number; id: string }
   | { kind: "probe-failed"; slot: number; error: string }
   | { kind: "full"; slot: number; id: string; freeMb: number; busy: boolean; action: "replaced" | "skipped"; error?: string };
 

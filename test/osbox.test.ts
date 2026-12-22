@@ -199,6 +199,16 @@ describe("store, leases & pool claiming", () => {
     expect(await claimPoolSlot(pool(2), boxesOf({ 1: full(false) }, false))).toMatchObject({ slot: 2 });
   });
 
+  test("a box still pausing is passed over, and used only when no other slot is free", async () => {
+    const pausing: Room = { kind: "pausing" };
+    const first = (await claimPoolSlot(pool(2), boxesOf({ 1: pausing })))!;
+    expect(first).toMatchObject({ slot: 2, dedicated: true });
+    // Slot 1 was let go again, though slot 2 is held.
+    expect(await claimPoolSlot(pool(2), boxesOf())).toMatchObject({ slot: 1, dedicated: true });
+    first.lease.release();
+    expect(await claimPoolSlot(pool(2), boxesOf({ 2: pausing }))).toMatchObject({ slot: 2, dedicated: true });
+  });
+
   test("a lease that has to share skips full boxes and never replaces one", async () => {
     const cfg = pool(2);
     for (let i = 0; i < 2; i++) await claimPoolSlot(cfg, boxesOf());
@@ -238,7 +248,7 @@ describe("store, leases & pool claiming", () => {
 
 /** Stands in for the provider's API; `handle` answers one request with a status, a body and headers. */
 async function withProvider<T>(
-  handle: (method: string, url: URL) => { status?: number; body?: unknown; headers?: Record<string, string> },
+  handle: (method: string, url: URL, req: Request) => { status?: number; body?: unknown; headers?: Record<string, string> } | Response,
   fn: (run: (...args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>, cacheDir: string, asked: string[]) => Promise<T>,
 ): Promise<T> {
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "osbox-api-"));
@@ -248,7 +258,9 @@ async function withProvider<T>(
     fetch(req) {
       const url = new URL(req.url);
       asked.push(`${req.method} ${url.pathname}`);
-      const { status = 200, body = {}, headers } = handle(req.method, url);
+      const reply = handle(req.method, url, req);
+      if (reply instanceof Response) return reply;
+      const { status = 200, body = {}, headers } = reply;
       return status === 204 ? new Response(null, { status }) : Response.json(body, { status, headers });
     },
   });
@@ -258,7 +270,7 @@ async function withProvider<T>(
     const child = Bun.spawn(["node", path.resolve(import.meta.dir, "../src/osbox.ts"), ...args], {
       env: {
         ...process.env, OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: "osbox", OSBOX_SSH_MUX_PATH: "", E2B_API_KEY: "e2b_00",
-        E2B_API_URL: `http://127.0.0.1:${server.port}`, PATH: `${cacheDir}:${process.env.PATH}`,
+        E2B_API_URL: `http://127.0.0.1:${server.port}`, E2B_SANDBOX_URL: `http://127.0.0.1:${server.port}`, PATH: `${cacheDir}:${process.env.PATH}`,
       },
       stdout: "pipe", stderr: "pipe",
     });
@@ -303,6 +315,45 @@ describe("provider calls", () => {
         expect(asked.filter((a) => a.startsWith("DELETE"))).toEqual(["DELETE /sandboxes/lost"]);
       },
     ));
+
+  test("a box that stopped before it could be resumed is killed once another takes its slot", () => {
+    // One command in a box, as envd answers it: started, "ok" on stdout, exit 0.
+    const frame = (message: object, flags = 0) => {
+      const json = Buffer.from(JSON.stringify(message));
+      const head = Buffer.alloc(5);
+      head.writeUInt8(flags, 0);
+      head.writeUInt32BE(json.length, 1);
+      return Buffer.concat([head, json]);
+    };
+    const ranOk = Buffer.concat([
+      frame({ event: { start: { pid: 1 } } }),
+      frame({ event: { data: { stdout: Buffer.from("ok\n").toString("base64") } } }),
+      frame({ event: { end: { exited: true, status: "exit status 0" } } }),
+      frame({}, 2),
+    ]);
+    let dir = "";
+    return withProvider(
+      (method, url, req) => {
+        if (url.pathname.startsWith("/process.Process/")) {
+          if (req.headers.get("e2b-sandbox-id") === "stopped") return { status: 502, body: { code: 502, message: "The sandbox was not found" } };
+          return new Response(ranOk, { headers: { "content-type": "application/connect+json" } });
+        }
+        if (method === "DELETE") return { status: 204 };
+        if (url.pathname.endsWith("/sandboxes")) {
+          fs.writeFileSync(path.join(dir, "ssh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+          return { status: 201, body: box("fresh", "osbox", "1") };
+        }
+        return { body: box("stopped", "osbox", "1") };
+      },
+      async (run, cacheDir, asked) => {
+        dir = cacheDir;
+        writeSlotState(cacheDir, "osbox-1", { id: "stopped", host: "h", slot: 1, updatedAt: 1 });
+        expect((await run("up", "1")).stderr).toContain("osbox-1 is up (fresh)");
+        expect(readSlotState(cacheDir, "osbox-1")?.id).toBe("fresh");
+        expect(asked.filter((a) => a.startsWith("DELETE"))).toEqual(["DELETE /sandboxes/stopped"]);
+      },
+    );
+  });
 
   test("a slot keeps its box when resuming it and creating another both fail, and the log says why", () =>
     withProvider(

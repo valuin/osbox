@@ -94,6 +94,7 @@ Before a lease uses a box, it checks that the box has at least `OSBOX_MIN_FREE_M
 
 - A full box that nobody uses is killed and replaced with a fresh one. Everything on it is lost.
 - A full box that another run shares, or that is running a command over SSH, is left alone. The lease moves on to the next slot.
+- A box the provider is still pausing takes no commands, sometimes for minutes. The lease skips it, and replaces it only when no other slot is free.
 - If every box is full and in use, the command doesn't run and `osbox lease` exits with 75.
 
 ## Event log
@@ -104,7 +105,7 @@ osbox writes one JSON line per pool or sandbox change to `$OSBOX_CACHE_DIR/event
 - `up` records `warm`, `resumed` or `created` once SSH answers. Its `ms` includes lock and readiness waits. `up-failed` records the last stage and elapsed time.
 - `template` maps a unique `templateVersion` baked into each new image to the provider's `templateId` and `buildId`. OSBox reads the marker during the existing daemon check. Older images have no marker.
 - `full`: a box without enough disk space, its free megabytes, and whether it was `replaced` or `skipped`.
-- `resume-failed` records why a cached box could not be resumed, before `up` creates another. `gone` means the provider no longer has the box. `probe-failed` means the disk check got no answer.
+- `resume-failed` records why a cached box could not be resumed, before `up` creates another. `gone` means the provider no longer has the box, and `pausing` that it had not finished pausing it. `probe-failed` means the disk check got no answer.
 - `down` and `pause` from those commands. A pause the provider does on its own after `OSBOX_IDLE_MS` isn't logged, because osbox never sees it.
 
 Match `runId` and `attemptId` to a caller's `TRACEPARENT` (version 00). OSBox generates IDs when no valid context is supplied and passes them to lease children. `osbox.revision` is checkout HEAD when available, and `osbox.digest` fingerprints the TypeScript source. `release.template` is the configured alias. `cachedSandboxId` and `templateVersion` describe the slot cache at release, which can change during shared use. An absent version is unknown. A lease alone does not prove that its remote command started.

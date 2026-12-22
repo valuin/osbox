@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
-import { Sandbox, type SandboxInfo, SandboxNotFoundError } from "e2b";
+import { Sandbox, type SandboxInfo, SandboxNotFoundError, SandboxNotRunningError } from "e2b";
 import * as v from "valibot";
 
 import { logEvent, type OsboxEvent } from "./events.ts";
@@ -109,6 +109,7 @@ export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
       if (cached && sshAnswers(name)) return ready("warm", cached.id, cached.templateVersion);
 
       let box: { id: string; templateVersion?: string } | undefined;
+      let stopped = false;
       if (cached) {
         try {
           stage = "resume";
@@ -120,11 +121,14 @@ export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
           // The slot keeps this box until another takes its place: with the provider out of reach,
           // creating one fails too, and a forgotten box would stay paused with nobody using it.
           box = undefined;
+          stopped = error instanceof SandboxNotRunningError;
           logEvent(config.OSBOX_CACHE_DIR, { kind: "resume-failed", slot, id: cached.id, error: String(error) });
         }
       }
       const created = !box;
       box ??= await createBox(config, slot, (next) => (stage = next));
+      // Nothing runs in a stopped box, and no slot names this one any more.
+      if (cached && stopped) await Sandbox.kill(cached.id).catch(() => {});
       const { id, templateVersion } = box;
       stage = "ssh";
       for (let i = 0; i < 40; i++) {
@@ -157,6 +161,8 @@ export type Room =
   | { kind: "free"; freeMb: number }
   /** `busy` when something runs in it over SSH. */
   | { kind: "full"; id: string; freeMb: number; busy: boolean }
+  /** The provider is still pausing it: it takes no commands for minutes, then is paused or lost. */
+  | { kind: "pausing" }
   /** The box did not answer, so waking the slot decides whether it works. */
   | { kind: "unknown"; error: string };
 
@@ -197,6 +203,10 @@ export async function roomOf(config: Config, slot: SlotNumber): Promise<Room> {
     if (error instanceof SandboxNotFoundError) {
       logEvent(config.OSBOX_CACHE_DIR, { kind: "gone", slot, id: cached.id });
       return { kind: "none" };
+    }
+    if (error instanceof SandboxNotRunningError) {
+      logEvent(config.OSBOX_CACHE_DIR, { kind: "pausing", slot, id: cached.id });
+      return { kind: "pausing" };
     }
     logEvent(config.OSBOX_CACHE_DIR, { kind: "probe-failed", slot, error: String(error) });
     return { kind: "unknown", error: String(error) };

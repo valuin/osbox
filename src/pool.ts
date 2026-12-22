@@ -39,7 +39,8 @@ const freeMbOf = (room: Room): number | undefined => (room.kind === "free" ? roo
 
 /**
  * Claims the first free slot whose box has disk space. A full box is replaced when nobody uses it
- * and skipped otherwise. With every slot taken, shares the one with the fewest runs whose box has
+ * and skipped otherwise. A box still pausing is taken only when no other slot is free, because waking
+ * its slot replaces it. With every slot taken, shares the one with the fewest runs whose box has
  * space. Undefined when no box has any.
  */
 export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): Promise<ClaimedSlot | undefined> {
@@ -48,17 +49,29 @@ export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): P
   const skip = (slot: SlotNumber, { id, freeMb, busy }: FullBox) =>
     logEvent(cacheDir, { kind: "full", slot, id, freeMb, busy, action: "skipped" });
 
+  let pausing: ClaimedSlot | undefined;
+  const take = (claimed: ClaimedSlot): ClaimedSlot => {
+    pausing?.lease.release();
+    return claimed;
+  };
   for (const slot of slots) {
     const lease = tryAcquireLease(poolLockPath(cacheDir, prefix, slot));
     if (!lease) continue;
     if (countSharers(cacheDir, prefix, slot) === 0) {
       const room = await boxes.room(config, slot);
-      if (room.kind !== "full") return { slot, dedicated: true, lease, freeMb: freeMbOf(room) };
-      if (room.busy) skip(slot, room);
-      else if (await boxes.replace(config, slot, room)) return { slot, dedicated: true, lease };
+      if (room.kind === "full") {
+        if (room.busy) skip(slot, room);
+        else if (await boxes.replace(config, slot, room)) return take({ slot, dedicated: true, lease });
+      } else if (room.kind !== "pausing") {
+        return take({ slot, dedicated: true, lease, freeMb: freeMbOf(room) });
+      } else if (!pausing) {
+        pausing = { slot, dedicated: true, lease };
+        continue;
+      }
     }
     lease.release();
   }
+  if (pausing) return pausing;
 
   const runs = new Map(slots.map((slot) => [slot, Number(isHeld(poolLockPath(cacheDir, prefix, slot))) + countSharers(cacheDir, prefix, slot)]));
   for (const slot of slots.toSorted((a, b) => runs.get(a)! - runs.get(b)!)) {
