@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { logEvent, shortArgv } from "../src/events.ts";
-import { claimPoolSlot, cmdLease, keepAwake, leaseEnvOf } from "../src/pool.ts";
+import { type Boxes, claimPoolSlot, cmdLease, keepAwake, leaseEnvOf, NO_ROOM } from "../src/pool.ts";
+import { parseRoom, PROBE, type Room } from "../src/sandbox.ts";
 import { parseCli, parseConfig, resolveApiKey, resolveSshPubKey, slotNameOf } from "../src/schema.ts";
 import {
   listCachedSlots,
@@ -150,32 +151,223 @@ describe("store, leases & pool claiming", () => {
     expect(order).toEqual(["a-start", "a-end", "b-start", "b-end"]);
   });
 
-  test("claimPoolSlot fans out 1..maxPool then overflows to slot 1", () => {
-    const cfg = parseConfig({ OSBOX_CACHE_DIR: tmpDir, OSBOX_MAX_POOL: "2" });
-    const c1 = claimPoolSlot(cfg);
-    const c2 = claimPoolSlot(cfg);
-    const c3 = claimPoolSlot(cfg);
-    expect(c1.slot).toBe(1);
-    expect(c1.dedicated).toBe(true);
-    expect(leaseEnvOf(cfg, c1)).toMatchObject({
-      OSBOX_HOST: "osbox-1",
-      OSBOX_SLOT: "1",
-      OSBOX_POOL: "osbox",
-      OSBOX_DEDICATED: "1",
-    });
-    expect(c2.slot).toBe(2);
-    expect(c2.dedicated).toBe(true);
-    expect(c3.slot).toBe(1);
-    expect(c3.dedicated).toBe(false);
+  /** Boxes that all have space, but for the slots `rooms` names; `replaced` lists the slots replaced. */
+  const boxesOf = (rooms: Record<number, Room> = {}, canReplace = true): Boxes & { replaced: number[] } => {
+    const replaced: number[] = [];
+    return {
+      replaced,
+      extend: async () => {},
+      room: async (_, slot) => rooms[slot] ?? { kind: "free", freeMb: 20_000 },
+      replace: async (_, slot) => {
+        if (canReplace) replaced.push(slot);
+        return canReplace;
+      },
+    };
+  };
+  const full = (busy: boolean): Room => ({ kind: "full", id: "old", freeMb: 12, busy });
+  const pool = (size: number) => parseConfig({ OSBOX_CACHE_DIR: tmpDir, OSBOX_MAX_POOL: String(size) });
+
+  test("claimPoolSlot fans out 1..maxPool, then spreads extra leases over the least shared slots", async () => {
+    const cfg = pool(2);
+    const claim = async () => (await claimPoolSlot(cfg, boxesOf()))!;
+    const [c1, c2, c3, c4, c5] = [await claim(), await claim(), await claim(), await claim(), await claim()];
+    expect([c1, c2, c3, c4, c5].map((c) => [c.slot, c.dedicated])).toEqual([[1, true], [2, true], [1, false], [2, false], [1, false]]);
+    expect(leaseEnvOf(cfg, c1)).toMatchObject({ OSBOX_HOST: "osbox-1", OSBOX_SLOT: "1", OSBOX_POOL: "osbox", OSBOX_DEDICATED: "1" });
     expect(leaseEnvOf(cfg, c3).OSBOX_DEDICATED).toBe("0");
 
-    c1.lease?.release();
-    const c4 = claimPoolSlot(cfg);
-    expect(c4.slot).toBe(1);
-    expect(c4.dedicated).toBe(true);
-    c2.lease?.release();
-    c4.lease?.release();
+    // Slot 1's own lease ended, but two runs still share it, so nobody gets it to themselves yet.
+    c1.lease.release();
+    expect(await claim()).toMatchObject({ dedicated: false });
+    for (const c of [c2, c3, c4, c5]) c.lease.release();
+    expect(await claim()).toMatchObject({ slot: 2, dedicated: true });
   });
+
+  test("a full box nobody uses is replaced, and the lease gets the fresh one", async () => {
+    const boxes = boxesOf({ 1: full(false) });
+    expect(await claimPoolSlot(pool(2), boxes)).toMatchObject({ slot: 1, dedicated: true });
+    expect(boxes.replaced).toEqual([1]);
+  });
+
+  test("a full box in use is skipped and left alone, and its slot is free for the next lease to check", async () => {
+    const boxes = boxesOf({ 1: full(true) });
+    expect(await claimPoolSlot(pool(2), boxes)).toMatchObject({ slot: 2, dedicated: true });
+    expect(boxes.replaced).toEqual([]);
+    expect(await claimPoolSlot(pool(2), boxesOf())).toMatchObject({ slot: 1, dedicated: true });
+  });
+
+  test("a full box that could not be replaced is skipped", async () => {
+    expect(await claimPoolSlot(pool(2), boxesOf({ 1: full(false) }, false))).toMatchObject({ slot: 2 });
+  });
+
+  test("a box still pausing is passed over, and used only when no other slot is free", async () => {
+    const pausing: Room = { kind: "pausing" };
+    const first = (await claimPoolSlot(pool(2), boxesOf({ 1: pausing })))!;
+    expect(first).toMatchObject({ slot: 2, dedicated: true });
+    // Slot 1 was let go again, though slot 2 is held.
+    expect(await claimPoolSlot(pool(2), boxesOf())).toMatchObject({ slot: 1, dedicated: true });
+    first.lease.release();
+    expect(await claimPoolSlot(pool(2), boxesOf({ 2: pausing }))).toMatchObject({ slot: 2, dedicated: true });
+  });
+
+  test("a lease that has to share skips full boxes and never replaces one", async () => {
+    const cfg = pool(2);
+    for (let i = 0; i < 2; i++) await claimPoolSlot(cfg, boxesOf());
+    const boxes = boxesOf({ 1: full(false) });
+    expect(await claimPoolSlot(cfg, boxes)).toMatchObject({ slot: 2, dedicated: false });
+    expect(boxes.replaced).toEqual([]);
+  });
+
+  test("with every box full and in use, the lease ends with 75 and its command never runs", async () => {
+    const ran = path.join(tmpDir, "ran");
+    expect(await cmdLease(pool(2), ["touch", ran], boxesOf({ 1: full(true), 2: full(true) }))).toBe(NO_ROOM);
+    expect(fs.existsSync(ran)).toBe(false);
+    expect(fs.readdirSync(path.join(tmpDir, "locks"))).toEqual([]);
+  });
+
+  test("parseRoom calls a box full when it lacks space or inodes, and busy when an SSH session runs something", () => {
+    const room = (out: string) => parseRoom("id", out, 5000);
+    expect(room("20480000 900000 0\n")).toEqual({ kind: "free", freeMb: 20_000 });
+    expect(room("1024000 900000 0\n")).toEqual({ kind: "full", id: "id", freeMb: 1000, busy: false });
+    expect(room("20480000 12 2\n")).toEqual({ kind: "full", id: "id", freeMb: 20_000, busy: true });
+    expect(room("df: error\n")).toEqual({ kind: "unknown", error: "unreadable probe output: df: error" });
+  });
+
+  test("the probe counts what runs under an SSH session, not idle sessions or what a job left behind", () => {
+    const bin = path.join(tmpDir, "bin");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "df"), '#!/bin/sh\necho head\n[ "$1" = -Pk ] && echo "/dev/vda 9 9 5120 1% /" || echo "/dev/vda 9 9 777 1% /"\n', { mode: 0o755 });
+    const probe = (ps: string) => {
+      fs.writeFileSync(path.join(bin, "ps"), `#!/bin/sh\ncat <<'X'\n${ps}\nX\n`, { mode: 0o755 });
+      return spawnSync("sh", ["-c", PROBE], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } }).stdout;
+    };
+    const idle = " 1 0 init\n 10 1 sshd\n 11 10 sshd\n 12 11 sshd\n 20 1 websocat\n 30 1 bun";
+    expect(probe(idle)).toBe("5120 777 0\n");
+    expect(probe(`${idle}\n 13 12 bash\n 14 13 bun`)).toBe("5120 777 1\n");
+  });
+});
+
+/** Stands in for the provider's API; `handle` answers one request with a status, a body and headers. */
+async function withProvider<T>(
+  handle: (method: string, url: URL, req: Request) => { status?: number; body?: unknown; headers?: Record<string, string> } | Response,
+  fn: (run: (...args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>, cacheDir: string, asked: string[]) => Promise<T>,
+): Promise<T> {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "osbox-api-"));
+  const asked: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      asked.push(`${req.method} ${url.pathname}`);
+      const reply = handle(req.method, url, req);
+      if (reply instanceof Response) return reply;
+      const { status = 200, body = {}, headers } = reply;
+      return status === 204 ? new Response(null, { status }) : Response.json(body, { status, headers });
+    },
+  });
+  // No SSH here: a box that is down.
+  fs.writeFileSync(path.join(cacheDir, "ssh"), "#!/bin/sh\nexit 255\n", { mode: 0o755 });
+  const run = async (...args: string[]) => {
+    const child = Bun.spawn(["node", path.resolve(import.meta.dir, "../src/osbox.ts"), ...args], {
+      env: {
+        ...process.env, OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: "osbox", OSBOX_SSH_MUX_PATH: "", E2B_API_KEY: "e2b_00",
+        E2B_API_URL: `http://127.0.0.1:${server.port}`, E2B_SANDBOX_URL: `http://127.0.0.1:${server.port}`, PATH: `${cacheDir}:${process.env.PATH}`,
+      },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    return { code, stdout, stderr };
+  };
+  try {
+    return await fn(run, cacheDir, asked);
+  } finally {
+    server.stop(true);
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+}
+
+describe("provider calls", () => {
+  const box = (id: string, prefix: string, slot: string) => ({
+    sandboxID: id, templateID: "t", alias: "osbox", clientID: "c", startedAt: "2026-12-22T00:00:00Z", endAt: "2026-12-22T00:05:00Z",
+    cpuCount: 8, memoryMB: 16384, diskSizeMB: 25600, envdVersion: "0.4.0", state: "paused", metadata: { role: "osbox", prefix, slot },
+  });
+
+  test("status lists every page and says which boxes this machine's pool uses", () =>
+    withProvider(
+      (_, url) =>
+        url.searchParams.get("nextToken")
+          ? { body: [box("second", "osbox", "2")] }
+          : { body: [box("first", "osbox", "1")], headers: { "x-next-token": "more" } },
+      async (run, cacheDir) => {
+        writeSlotState(cacheDir, "osbox-2", { id: "second", host: "h", slot: 2, updatedAt: 1 });
+        expect((await run("status")).stdout).toBe("SLOT\tSTATE\tID\tIN USE HERE\nosbox-1\tpaused\tfirst\tno\nosbox-2\tpaused\tsecond\tyes\n");
+      },
+    ));
+
+  test("down all asks only for its own prefix's boxes", () =>
+    withProvider(
+      (method, url) => {
+        if (method === "DELETE") return { status: 204 };
+        const mine = decodeURIComponent(url.searchParams.get("metadata") ?? "").includes("prefix=osbox");
+        return { body: mine ? [box("lost", "osbox", "1")] : [box("lost", "osbox", "1"), box("theirs", "other", "1")] };
+      },
+      async (run, _, asked) => {
+        expect((await run("down", "all")).code).toBe(0);
+        expect(asked.filter((a) => a.startsWith("DELETE"))).toEqual(["DELETE /sandboxes/lost"]);
+      },
+    ));
+
+  test("a box that stopped before it could be resumed is killed once another takes its slot", () => {
+    // One command in a box, as envd answers it: started, "ok" on stdout, exit 0.
+    const frame = (message: object, flags = 0) => {
+      const json = Buffer.from(JSON.stringify(message));
+      const head = Buffer.alloc(5);
+      head.writeUInt8(flags, 0);
+      head.writeUInt32BE(json.length, 1);
+      return Buffer.concat([head, json]);
+    };
+    const ranOk = Buffer.concat([
+      frame({ event: { start: { pid: 1 } } }),
+      frame({ event: { data: { stdout: Buffer.from("ok\n").toString("base64") } } }),
+      frame({ event: { end: { exited: true, status: "exit status 0" } } }),
+      frame({}, 2),
+    ]);
+    let dir = "";
+    return withProvider(
+      (method, url, req) => {
+        if (url.pathname.startsWith("/process.Process/")) {
+          if (req.headers.get("e2b-sandbox-id") === "stopped") return { status: 502, body: { code: 502, message: "The sandbox was not found" } };
+          return new Response(ranOk, { headers: { "content-type": "application/connect+json" } });
+        }
+        if (method === "DELETE") return { status: 204 };
+        if (url.pathname.endsWith("/sandboxes")) {
+          fs.writeFileSync(path.join(dir, "ssh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+          return { status: 201, body: box("fresh", "osbox", "1") };
+        }
+        return { body: box("stopped", "osbox", "1") };
+      },
+      async (run, cacheDir, asked) => {
+        dir = cacheDir;
+        writeSlotState(cacheDir, "osbox-1", { id: "stopped", host: "h", slot: 1, updatedAt: 1 });
+        expect((await run("up", "1")).stderr).toContain("osbox-1 is up (fresh)");
+        expect(readSlotState(cacheDir, "osbox-1")?.id).toBe("fresh");
+        expect(asked.filter((a) => a.startsWith("DELETE"))).toEqual(["DELETE /sandboxes/stopped"]);
+      },
+    );
+  });
+
+  test("a slot keeps its box when resuming it and creating another both fail, and the log says why", () =>
+    withProvider(
+      () => ({ status: 500, body: { code: 500, message: "provider is down" } }),
+      async (run, cacheDir) => {
+        writeSlotState(cacheDir, "osbox-1", { id: "kept", host: "h", slot: 1, updatedAt: 1 });
+        expect((await run("up", "1")).code).toBe(1);
+        expect(readSlotState(cacheDir, "osbox-1")?.id).toBe("kept");
+        const day = fs.readdirSync(path.join(cacheDir, "events"))[0]!;
+        const events = fs.readFileSync(path.join(cacheDir, "events", day), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        expect(events[0]).toMatchObject({ kind: "resume-failed", slot: 1, id: "kept" });
+        expect(events[0].error).toContain("provider is down");
+      },
+    ));
 });
 
 describe("event log", () => {
@@ -211,11 +403,11 @@ describe("event log", () => {
     expect(() => logEvent(cacheDir, { kind: "pause", slot: 1, id: "a" })).not.toThrow();
   });
 
-  const noExtend = async () => {};
+  const boxes: Boxes = { extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false };
 
   test("a lease logs its slot, command and how long it held the slot", async () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "2" });
-    expect(await cmdLease(cfg, ["/bin/sh", "-c", "exit 3"], noExtend)).toBe(3);
+    expect(await cmdLease(cfg, ["/bin/sh", "-c", "exit 3"], boxes)).toBe(3);
     const [lease, release] = lines(new Date().toISOString().slice(0, 10));
     expect(lease).toMatchObject({ kind: "lease", slot: 1, dedicated: true, argv: ["/bin/sh", "-c", "exit 3"], cwd: process.cwd() });
     expect(release).toMatchObject({ kind: "release", slot: 1, dedicated: true, code: 3 });
@@ -252,7 +444,7 @@ describe("event log", () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_TEMPLATE: "new-alias" });
     const templateVersion = crypto.randomUUID();
     writeSlotState(cacheDir, "osbox-1", { id: "cached", host: "sandbox", updatedAt: 1, slot: 1, templateVersion });
-    expect(await cmdLease(cfg, ["/bin/sh", "-c", 'test -n "$TRACEPARENT"'], noExtend)).toBe(0);
+    expect(await cmdLease(cfg, ["/bin/sh", "-c", 'test -n "$TRACEPARENT"'], boxes)).toBe(0);
     const events = lines(new Date().toISOString().slice(0, 10));
     expect(events.at(-1)).toMatchObject({ kind: "release", cachedSandboxId: "cached", template: "new-alias", templateVersion });
   });
@@ -273,8 +465,11 @@ describe("event log", () => {
 
   test("a failed extension is logged and the lease carries on", async () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "1" });
-    const code = await cmdLease(cfg, ["/bin/sh", "-c", "exit 0"], async () => {
-      throw new Error("sandbox not found");
+    const code = await cmdLease(cfg, ["/bin/sh", "-c", "exit 0"], {
+      ...boxes,
+      extend: async () => {
+        throw new Error("sandbox not found");
+      },
     });
     expect(code).toBe(0);
     const events = lines(new Date().toISOString().slice(0, 10));
@@ -284,7 +479,7 @@ describe("event log", () => {
 
   test("a signal to the lease goes to its command, and the lease ends when the command does", async () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "1" });
-    const leased = cmdLease(cfg, ["/bin/sh", "-c", "trap 'exit 7' TERM; while :; do sleep 0.05; done"], noExtend);
+    const leased = cmdLease(cfg, ["/bin/sh", "-c", "trap 'exit 7' TERM; while :; do sleep 0.05; done"], boxes);
     await new Promise((r) => setTimeout(r, 200));
     process.kill(process.pid, "SIGTERM");
     expect(await leased).toBe(7);

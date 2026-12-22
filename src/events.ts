@@ -35,12 +35,17 @@ const MAX_WORD = 120;
 export type OsboxEvent =
   | { kind: "template"; template: string; templateVersion: string; templateId: string; buildId: string; ms: number }
   | { kind: "up-failed"; slot: number; stage: "config" | "lock" | "resume" | "create" | "daemons" | "ssh"; ms: number }
-  | { kind: "lease"; slot: number; dedicated: boolean; argv: string[]; cwd: string }
+  | { kind: "lease"; slot: number; dedicated: boolean; freeMb?: number; argv: string[]; cwd: string }
   | { kind: "release"; slot: number; dedicated: boolean; ms: number; code: number | null; cachedSandboxId?: string; templateVersion?: string; template: string }
   | { kind: "up"; slot: number; how: "resumed" | "created" | "warm"; templateVersion?: string; id: string; replaced?: string; ms: number }
   | { kind: "down"; slot: number; id: string }
   | { kind: "pause"; slot: number; id: string }
-  | { kind: "extend-failed"; slot: number; error: string };
+  | { kind: "extend-failed"; slot: number; error: string }
+  | { kind: "resume-failed"; slot: number; id: string; error: string }
+  | { kind: "gone"; slot: number; id: string }
+  | { kind: "pausing"; slot: number; id: string }
+  | { kind: "probe-failed"; slot: number; error: string }
+  | { kind: "full"; slot: number; id: string; freeMb: number; busy: boolean; action: "replaced" | "skipped"; error?: string };
 
 const dayOf = (at: Date): string => at.toISOString().slice(0, 10);
 

@@ -58,8 +58,8 @@ Get an API key from your provider's dashboard and put it in `E2B_API_KEY` or in 
 | `osbox lease -- <cmd...>` | Claims a free slot and runs the command **locally** with `OSBOX_*` set, for callers that do their own SSH. |
 | `osbox ssh [slot] [cmd...]` | `ssh` into a slot. |
 | `osbox pause [slot\|all]` | Pauses now instead of waiting for the idle timeout. |
-| `osbox down [slot\|all]` | Kills the sandbox. `all` also kills any sandbox osbox started but lost track of. |
-| `osbox status` | Lists the pool's sandboxes and their state. |
+| `osbox down [slot\|all]` | Kills the sandbox. `all` also kills every other sandbox with this `OSBOX_HOST_PREFIX`, including ones another machine started. |
+| `osbox status` | Lists every osbox sandbox on the account, its state, and whether this machine's pool uses it. |
 | `osbox rebuild-template` | Rebuilds the template. |
 
 A slot is `1` to `32`, or its host name (`osbox-3`).
@@ -72,7 +72,7 @@ For a canary, use a separate host prefix and one slot. Exercise the frozen priva
 
 ## Pooling from your own tool
 
-`osbox lease` is the primitive. It locks the first free slot, runs your command with these set, and unlocks the slot when the command exits, even on Ctrl-C:
+`osbox lease` is the primitive. It locks the first free slot whose box has disk space, runs your command with these set, and unlocks the slot when the command exits, even on Ctrl-C:
 
 | Variable | Example | Meaning |
 |---|---|---|
@@ -80,13 +80,22 @@ For a canary, use a separate host prefix and one slot. Exercise the frozen priva
 | `OSBOX_SLOT` | `2` | Slot number |
 | `OSBOX_POOL` | `osbox` | Host prefix shared by the whole pool |
 | `OSBOX_WAKE` | `osbox up 2` | Run this to make sure the box is awake |
-| `OSBOX_DEDICATED` | `1` | `0` when every slot was taken and you're sharing slot 1 |
+| `OSBOX_DEDICATED` | `1` | `0` when every slot was taken and you're sharing one |
 
 ```sh
 osbox lease -- sh -c '$OSBOX_WAKE && rsync -a ./ "$OSBOX_HOST:work/" && ssh "$OSBOX_HOST" "cd work && make test"'
 ```
 
-When all `OSBOX_MAX_POOL` slots are held, a new lease doesn't wait. It shares slot 1 with `OSBOX_DEDICATED=0`, so your tool can decide whether to queue there.
+When all `OSBOX_MAX_POOL` slots are held, a new lease doesn't wait. It shares the slot with the fewest runs, with `OSBOX_DEDICATED=0`, so your tool can decide whether to queue there.
+
+### Full boxes
+
+Before a lease uses a box, it checks that the box has at least `OSBOX_MIN_FREE_MB` of free disk. The check takes about 0.1 s on a running box and wakes a paused one.
+
+- A full box that nobody uses is killed and replaced with a fresh one. Everything on it is lost.
+- A full box that another run shares, or that is running a command over SSH, is left alone. The lease moves on to the next slot.
+- A box the provider is still pausing takes no commands, sometimes for minutes. The lease skips it, and replaces it only when no other slot is free.
+- If every box is full and in use, the command doesn't run and `osbox lease` exits with 75.
 
 ## Event log
 
@@ -95,6 +104,8 @@ osbox writes one JSON line per pool or sandbox change to `$OSBOX_CACHE_DIR/event
 - `lease` and `release`: the slot, whether the caller got it to itself, the command and folder, and on release how long it held the slot and its exit code.
 - `up` records `warm`, `resumed` or `created` once SSH answers. Its `ms` includes lock and readiness waits. `up-failed` records the last stage and elapsed time.
 - `template` maps a unique `templateVersion` baked into each new image to the provider's `templateId` and `buildId`. OSBox reads the marker during the existing daemon check. Older images have no marker.
+- `full`: a box without enough disk space, its free megabytes, and whether it was `replaced` or `skipped`.
+- `resume-failed` records why a cached box could not be resumed, before `up` creates another. `gone` means the provider no longer has the box, and `pausing` that it had not finished pausing it. `probe-failed` means the disk check got no answer.
 - `down` and `pause` from those commands. A pause the provider does on its own after `OSBOX_IDLE_MS` isn't logged, because osbox never sees it.
 
 Match `runId` and `attemptId` to a caller's `TRACEPARENT` (version 00). OSBox generates IDs when no valid context is supplied and passes them to lease children. `osbox.revision` is checkout HEAD when available, and `osbox.digest` fingerprints the TypeScript source. `release.template` is the configured alias. `cachedSandboxId` and `templateVersion` describe the slot cache at release, which can change during shared use. An absent version is unknown. A lease alone does not prove that its remote command started.
@@ -113,6 +124,7 @@ jq -c 'select(.kind == "up")' ~/.cache/osbox/events/*.jsonl   # when each box wa
 | `OSBOX_TEMPLATE` | `osbox` |
 | `OSBOX_HOST_PREFIX` | `osbox` |
 | `OSBOX_MAX_POOL` | `4` (1 to 32) |
+| `OSBOX_MIN_FREE_MB` | `5000`. A lease skips or replaces a box with less free disk |
 | `OSBOX_IDLE_MS` | `300000` (5 min before a box pauses) |
 | `OSBOX_CACHE_DIR` | `~/.cache/osbox` |
 | `OSBOX_PLAYWRIGHT` | `playwright@1.65.0`. Comma-separated npm specs whose Chromium the template installs, e.g. `playwright@1.65.0,flashwright@1.64.1-flashwright.12` |
