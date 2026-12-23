@@ -409,6 +409,24 @@ describe("provider calls", () => {
       },
     ));
 
+  test.each([
+    ["is still pausing when the connection drops counts as paused", () => new Response(new ReadableStream({ start: (c) => c.error(new Error("dropped")) })), "paused osbox-1 (b1)\n", 2],
+    ["the provider refuses to pause is reported at once", () => ({ status: 500, body: { code: 500, message: "no space" } }), "pause osbox-1: 500: no space\n", 0],
+  ])("a box that %s", (_, answer, said, looks) => {
+    let looked = 0;
+    return withProvider(
+      (method, url) => {
+        if (url.pathname.endsWith("/pause")) return answer();
+        return { body: { ...box("b1", "osbox", "1"), state: method === "GET" && ++looked > 1 ? "paused" : "running" } };
+      },
+      async (run, cacheDir) => {
+        writeSlotState(cacheDir, "osbox-1", { id: "b1", host: "h", slot: 1, updatedAt: 1 });
+        expect((await run("pause", "1")).stderr).toBe(said);
+        expect(looked).toBe(looks);
+      },
+    );
+  });
+
   test("down all asks only for its own prefix's boxes", () =>
     withProvider(
       (method, url) => {

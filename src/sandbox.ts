@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
-import { Sandbox, type SandboxInfo, type SandboxListOpts, SandboxNotFoundError, SandboxNotRunningError } from "e2b";
+import { Sandbox, SandboxError, type SandboxInfo, type SandboxListOpts, SandboxNotFoundError, SandboxNotRunningError } from "e2b";
 import * as v from "valibot";
 
 import { logEvent, type OsboxEvent } from "./events.ts";
@@ -345,6 +345,26 @@ export async function cmdDown(config: Config, target: SlotTarget): Promise<void>
   }
 }
 
+/** OpenScale took up to 11 minutes to pause a box with 7 GB in memory. */
+const PAUSE_MS = 20 * 60_000;
+
+/**
+ * The SDK gives up on a request after 1 minute, or Node does after 5, while the provider goes on
+ * pausing. This then watches the box until it is paused.
+ */
+async function pause(sbx: Sandbox): Promise<void> {
+  const deadline = Date.now() + PAUSE_MS;
+  try {
+    await sbx.pause();
+  } catch (error) {
+    if (error instanceof SandboxError) throw error;
+    while ((await sbx.getInfo()).state !== "paused") {
+      if (Date.now() > deadline) throw error;
+      await new Promise((r) => setTimeout(r, 2_000));
+    }
+  }
+}
+
 export async function cmdPause(config: Config, target: SlotTarget): Promise<void> {
   applyApiEnv(config);
   const slots =
@@ -356,7 +376,7 @@ export async function cmdPause(config: Config, target: SlotTarget): Promise<void
     if (!cached) continue;
     try {
       const sbx = await Sandbox.connect(cached.id);
-      await sbx.betaPause();
+      await pause(sbx);
       process.stderr.write(`paused ${name} (${cached.id})\n`);
       logEvent(config.OSBOX_CACHE_DIR, { kind: "pause", slot, id: cached.id });
     } catch (err) {
