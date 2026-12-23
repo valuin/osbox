@@ -47,10 +47,11 @@ const freeMbOf = (room: Room): number | undefined => (room.kind === "free" ? roo
 /**
  * Claims the first free slot whose box has disk space and its CPU to itself. Providers put several
  * boxes on one machine's cores, so of the first OSBOX_CPU_TRIES free slots a crowded one is passed
- * over, and the least crowded is taken when all are. A full box is replaced when nobody uses it
- * and skipped otherwise. A box still pausing is taken only when no other slot is free, because waking
- * its slot replaces it. With every slot taken, shares the one with the fewest runs whose box has
- * space. Undefined when no box has any.
+ * over, and the least crowded is taken when all are. A slot without a box comes last, as the others
+ * still have their checkouts and installs. A full box is replaced when nobody uses it and skipped
+ * otherwise. A box still pausing is taken only when no other slot is free, because waking its slot
+ * replaces it. With every slot taken, shares the one with the fewest runs whose box has space.
+ * Undefined when no box has any.
  */
 export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): Promise<ClaimedSlot | undefined> {
   const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
@@ -62,11 +63,13 @@ export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): P
   let pausing: ClaimedSlot | undefined;
   let crowded: (ClaimedSlot & { steal: number }) | undefined;
   let tries = 0;
+  const queue = [...slots];
+  const missing = new Set<SlotNumber>();
   const take = (claimed: ClaimedSlot): ClaimedSlot => {
     for (const other of [pausing, crowded]) if (other !== claimed) other?.lease.release();
     return claimed;
   };
-  for (const slot of slots) {
+  for (const slot of queue) {
     if (tries === config.OSBOX_CPU_TRIES) break;
     const lease = tryAcquireLease(poolLockPath(cacheDir, prefix, slot));
     if (!lease) continue;
@@ -75,6 +78,9 @@ export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): P
       if (room.kind === "full") {
         if (room.busy) skip(slot, room);
         else if (await boxes.replace(config, slot, room)) return take({ slot, dedicated: true, lease });
+      } else if (room.kind === "none" && !missing.has(slot)) {
+        missing.add(slot);
+        queue.push(slot);
       } else if (room.kind !== "pausing") {
         const claimed: ClaimedSlot = { slot, dedicated: true, lease, freeMb: freeMbOf(room) };
         if (config.OSBOX_CPU_TRIES === 1 || room.kind === "unknown") return take(claimed);

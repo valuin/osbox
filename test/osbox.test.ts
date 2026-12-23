@@ -224,6 +224,13 @@ describe("store, leases & pool claiming", () => {
     expect(await claimPoolSlot(pool(2), boxesOf({ 2: pausing }))).toMatchObject({ slot: 2, dedicated: true });
   });
 
+  test("a slot without a box is taken once no slot with one is free", async () => {
+    const boxes = boxesOf({ 1: { kind: "none" }, 3: { kind: "none" } });
+    const taken: unknown[] = [];
+    for (let i = 0; i < 4; i++) taken.push((await claimPoolSlot(pool(4), boxes))?.slot);
+    expect(taken).toEqual([2, 4, 1, 3]);
+  });
+
   test("a lease passes over a box that shares its machine with a busy one", async () => {
     const boxes = onMachines({ 1: "a", 2: "a", 3: "a", 4: "b" });
     expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 1, steal: 0 });
