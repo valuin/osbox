@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 
 import { logEvent, shortArgv } from "../src/events.ts";
 import { type Boxes, claimPoolSlot, cmdLease, keepAwake, leaseEnvOf, NO_ROOM } from "../src/pool.ts";
@@ -543,5 +544,28 @@ describe("event log", () => {
 
   test("long argv words are cut", () => {
     expect(shortArgv(["sh", "x".repeat(500)])).toEqual(["sh", `${"x".repeat(120)}…`]);
+  });
+});
+
+describe("a lock whose holder died", () => {
+  test("goes to one of the processes that want it at once", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "osbox-race-"));
+    const locks = 400;
+    // No process has this pid: it is over every system's limit.
+    for (let i = 0; i < locks; i++) fs.writeFileSync(path.join(dir, `${i}.lock`), JSON.stringify({ pid: 99_999_999, startedAt: 1, nonce: `dead-${i}` }));
+    const racer = `
+      const { tryAcquireLease } = await import(${JSON.stringify(path.join(import.meta.dir, "../src/store.ts"))});
+      while (Date.now() < Number(process.argv[1]));
+      const got = [];
+      for (let i = 0; i < ${locks}; i++) if (tryAcquireLease(${JSON.stringify(dir)} + "/" + i + ".lock")) got.push(i);
+      console.log(got.join(" "));
+      setTimeout(() => {}, 1500);`;
+    const start = String(Date.now() + 700);
+    const got = await Promise.all(Array.from({ length: 6 }, async () => {
+      const { stdout } = await promisify(execFile)("node", ["--input-type=module", "-e", racer, start]);
+      return stdout.trim().split(" ").filter(Boolean).map(Number);
+    }));
+    fs.rmSync(dir, { recursive: true, force: true });
+    expect(got.flat().sort((a, b) => a - b)).toEqual(Array.from({ length: locks }, (_, i) => i));
   });
 });

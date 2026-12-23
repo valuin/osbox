@@ -14,13 +14,20 @@ export function writeAtomic(filePath: string, content: string): void {
   fs.renameSync(tmp, filePath);
 }
 
-export function readJson<T>(filePath: string, schema: v.GenericSchema<unknown, T>): T | null {
-  let text: string;
+function readText(filePath: string): string | null {
   try {
-    text = fs.readFileSync(filePath, "utf8");
+    return fs.readFileSync(filePath, "utf8");
   } catch {
     return null;
   }
+}
+
+export function readJson<T>(filePath: string, schema: v.GenericSchema<unknown, T>): T | null {
+  const text = readText(filePath);
+  return text === null ? null : parseJson(text, schema);
+}
+
+function parseJson<T>(text: string, schema: v.GenericSchema<unknown, T>): T | null {
   try {
     const parsed = v.safeParse(schema, JSON.parse(text));
     return parsed.success ? parsed.output : null;
@@ -93,43 +100,69 @@ export function tryAcquireLease(lockPath: string, pid: number = process.pid): He
     startedAt: Date.now(),
     nonce: crypto.randomBytes(8).toString("hex"),
   };
-  const payload = JSON.stringify(lease) + "\n";
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = fs.openSync(lockPath, "wx");
-      try {
-        fs.writeSync(fd, payload);
-      } finally {
-        fs.closeSync(fd);
-      }
-      let released = false;
-      return {
-        path: lockPath,
-        lease,
-        release() {
-          if (released) return;
-          released = true;
-          // Only unlink if the file still carries our nonce (never clobber another holder).
-          const current = readJson(lockPath, LeaseSchema);
-          if (current?.nonce === lease.nonce) {
-            try {
-              fs.unlinkSync(lockPath);
-            } catch {}
-          }
-        },
-      };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      const existing = readJson(lockPath, LeaseSchema);
+  // Linked into place whole, so no other process finds the lock without its holder.
+  const draft = `${lockPath}.${lease.nonce}.tmp`;
+  fs.writeFileSync(draft, JSON.stringify(lease) + "\n");
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (createOnce(() => fs.linkSync(draft, lockPath))) return heldLease(lockPath, lease);
+      const found = readText(lockPath);
+      if (found === null) continue; // Released since.
+      const existing = parseJson(found, LeaseSchema);
       if (existing && pidAlive(existing.pid)) return null;
-      // Dead PID or corrupt lease file: reap and retry once.
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {}
+      reap(lockPath, found, existing?.nonce ?? "corrupt");
     }
+    return null;
+  } finally {
+    fs.rmSync(draft, { force: true });
   }
-  return null;
+}
+
+function heldLease(lockPath: string, lease: Lease): HeldLease {
+  let released = false;
+  return {
+    path: lockPath,
+    lease,
+    release() {
+      if (released) return;
+      released = true;
+      // Only unlink if the file still carries our nonce (never clobber another holder).
+      const current = readJson(lockPath, LeaseSchema);
+      if (current?.nonce === lease.nonce) fs.rmSync(lockPath, { force: true });
+    },
+  };
+}
+
+/** How long a reaper that crashed keeps others from the lock it was removing. */
+const REAPER_MS = 5_000;
+
+/**
+ * Removes the lock file if it still reads `dead`. One process at a time does it for a given
+ * lease and looks again first: another may have reaped it and taken the lock since.
+ */
+function reap(lockPath: string, dead: string, nonce: string): void {
+  const mark = `${lockPath}.${nonce}.reap`;
+  if (!createOnce(() => fs.closeSync(fs.openSync(mark, "wx")))) {
+    const age = Date.now() - (fs.statSync(mark, { throwIfNoEntry: false })?.mtimeMs ?? Infinity);
+    if (age > REAPER_MS) fs.rmSync(mark, { force: true });
+    return;
+  }
+  try {
+    if (readText(lockPath) === dead) fs.rmSync(lockPath, { force: true });
+  } finally {
+    fs.rmSync(mark, { force: true });
+  }
+}
+
+/** Whether `create` made its file, false when the file was there already. */
+function createOnce(create: () => void): boolean {
+  try {
+    create();
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    return false;
+  }
 }
 
 /** Waits up to `timeoutMs` for an exclusive lease, runs `fn`, and always releases it. */
