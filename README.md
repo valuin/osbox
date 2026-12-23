@@ -72,7 +72,7 @@ For a canary, use a separate host prefix and one slot. Exercise the frozen priva
 
 ## Pooling from your own tool
 
-`osbox lease` is the primitive. It locks the first free slot whose box has disk space, runs your command with these set, and unlocks the slot when the command exits, even on Ctrl-C:
+`osbox lease` is the primitive. It locks the first free slot whose box has disk space and its CPU to itself, runs your command with these set, and unlocks the slot when the command exits, even on Ctrl-C:
 
 | Variable | Example | Meaning |
 |---|---|---|
@@ -97,6 +97,14 @@ Before a lease uses a box, it checks that the box has at least `OSBOX_MIN_FREE_M
 - A box the provider is still pausing takes no commands, sometimes for minutes. The lease skips it, and replaces it only when no other slot is free.
 - If every box is full and in use, the command doesn't run and `osbox lease` exits with 75.
 
+### Crowded boxes
+
+A provider can put several boxes on one machine and sell its cores more than once. On OpenScale, four busy 8 vCPU boxes on one machine each got a quarter of their CPU. The API doesn't say which boxes share a machine, so a lease measures it. It keeps every core busy for 0.4 s in the free box and in the boxes other leases hold, all at once, and reads how much CPU time the free box lost.
+
+- A box that loses more than 25% is passed over for the next free one, up to `OSBOX_CPU_TRIES` boxes. If all of them are crowded, the lease takes the one that lost least.
+- The check takes about 0.5 s per box, plus the time to wake or create a box that isn't running. `OSBOX_CPU_TRIES=1` turns it off.
+- It only sees the pool on this computer, so a lease on another computer can still land next to yours.
+
 ## Event log
 
 osbox writes one JSON line per pool or sandbox change to `$OSBOX_CACHE_DIR/events/<UTC day>.jsonl` and keeps 30 days:
@@ -104,6 +112,7 @@ osbox writes one JSON line per pool or sandbox change to `$OSBOX_CACHE_DIR/event
 - `lease` and `release`: the slot, whether the caller got it to itself, the command and folder, and on release how long it held the slot and its exit code.
 - `up` records `warm`, `resumed` or `created` once SSH answers. Its `ms` includes lock and readiness waits. `up-failed` records the last stage and elapsed time.
 - `template` maps a unique `templateVersion` baked into each new image to the provider's `templateId` and `buildId`. OSBox reads the marker during the existing daemon check. Older images have no marker.
+- `lease` also has `steal`, the percent of its CPU time the box lost in the check, and `crowded` records each box passed over for it.
 - `full`: a box without enough disk space, its free megabytes, and whether it was `replaced` or `skipped`.
 - `resume-failed` records why a cached box could not be resumed, before `up` creates another. `gone` means the provider no longer has the box, and `pausing` that it had not finished pausing it. `probe-failed` means the disk check got no answer.
 - `down` and `pause` from those commands. A pause the provider does on its own after `OSBOX_IDLE_MS` isn't logged, because osbox never sees it.
@@ -125,6 +134,7 @@ jq -c 'select(.kind == "up")' ~/.cache/osbox/events/*.jsonl   # when each box wa
 | `OSBOX_HOST_PREFIX` | `osbox` |
 | `OSBOX_MAX_POOL` | `4` (1 to 32) |
 | `OSBOX_MIN_FREE_MB` | `5000`. A lease skips or replaces a box with less free disk |
+| `OSBOX_CPU_TRIES` | `4` (1 to 32). Free boxes a lease measures to find one with its CPU to itself; `1` turns the check off |
 | `OSBOX_IDLE_MS` | `300000` (5 min before a box pauses) |
 | `OSBOX_CACHE_DIR` | `~/.cache/osbox` |
 | `OSBOX_PLAYWRIGHT` | `playwright@1.65.0`. Comma-separated npm specs whose Chromium the template installs, e.g. `playwright@1.65.0,flashwright@1.64.1-flashwright.12` |

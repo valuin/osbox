@@ -213,6 +213,51 @@ export async function roomOf(config: Config, slot: SlotNumber): Promise<Room> {
   }
 }
 
+/** Keeps every core busy for 0.4 s and prints /proc/stat's CPU line before and after. Needs only a shell. */
+export const BURST = `head -1 /proc/stat
+for i in $(seq "$(nproc)"); do timeout 0.4 sh -c 'while :; do :; done' & done; wait
+head -1 /proc/stat`;
+
+/** The percent of the CPU time between BURST's two lines that the machine gave to other boxes (`steal`). */
+export function parseSteal(out: string): number | undefined {
+  const [before, after] = out.trim().split("\n").map((line) => {
+    // cpu user nice system idle iowait irq softirq steal; the guest columns after them are already in user.
+    const ticks = /^cpu +(\d+(?: \d+){7})/.exec(line)?.[1]?.split(" ").map(Number);
+    return ticks && { steal: ticks[7]!, total: ticks.reduce((sum, each) => sum + each, 0) };
+  });
+  if (!before || !after || after.total <= before.total) return undefined;
+  return Math.round((100 * (after.steal - before.steal)) / (after.total - before.total));
+}
+
+/**
+ * How crowded the machine under the slot's box is. The provider doesn't say which boxes share one,
+ * so this runs the burst in the slot's box and in the `busy` ones at once: if one of them is on the
+ * same machine, the slot's box loses CPU time to it, whatever its job is doing at that moment.
+ * Creates the box when the slot has none. About 0.5 s on a running box.
+ */
+export async function stealOf(config: Config, slot: SlotNumber, busy: readonly SlotNumber[]): Promise<number | undefined> {
+  const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
+  const burst = async (id: string) => {
+    const sbx = await Sandbox.connect(id, { timeoutMs: config.OSBOX_IDLE_MS, requestTimeoutMs: 20_000 });
+    return (await sbx.commands.run(BURST, { timeoutMs: 10_000 })).stdout;
+  };
+  try {
+    applyApiEnv(config);
+    if (!readSlotState(cacheDir, slotNameOf(prefix, slot))) await cmdUp(config, slot);
+    const idOf = (each: SlotNumber) => readSlotState(cacheDir, slotNameOf(prefix, each))?.id;
+    const id = idOf(slot);
+    if (!id) return undefined;
+    const neighbours = busy.flatMap((each) => idOf(each) ?? []);
+    const [out] = await Promise.all([burst(id), ...neighbours.map((each) => burst(each).catch(() => {}))]);
+    const steal = parseSteal(out);
+    if (steal === undefined) logEvent(cacheDir, { kind: "probe-failed", slot, error: `unreadable CPU times: ${out.trim().slice(0, 200)}` });
+    return steal;
+  } catch (error) {
+    logEvent(cacheDir, { kind: "probe-failed", slot, error: String(error) });
+    return undefined;
+  }
+}
+
 /**
  * Gives the slot a fresh box and kills the full one, `full.id`, which only this machine's cache
  * names. The caller holds the slot. Returns false, leaving the box alone, when a run shares the

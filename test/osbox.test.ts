@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { logEvent, shortArgv } from "../src/events.ts";
 import { type Boxes, claimPoolSlot, cmdLease, keepAwake, leaseEnvOf, NO_ROOM } from "../src/pool.ts";
-import { parseRoom, PROBE, type Room } from "../src/sandbox.ts";
+import { parseRoom, parseSteal, PROBE, type Room } from "../src/sandbox.ts";
 import { parseCli, parseConfig, resolveApiKey, resolveSshPubKey, slotNameOf } from "../src/schema.ts";
 import {
   listCachedSlots,
@@ -151,7 +151,7 @@ describe("store, leases & pool claiming", () => {
     expect(order).toEqual(["a-start", "a-end", "b-start", "b-end"]);
   });
 
-  /** Boxes that all have space, but for the slots `rooms` names; `replaced` lists the slots replaced. */
+  /** Boxes that all have space and their CPU to themselves, but for the slots `rooms` names; `replaced` lists the slots replaced. */
   const boxesOf = (rooms: Record<number, Room> = {}, canReplace = true): Boxes & { replaced: number[] } => {
     const replaced: number[] = [];
     return {
@@ -161,6 +161,20 @@ describe("store, leases & pool claiming", () => {
       replace: async (_, slot) => {
         if (canReplace) replaced.push(slot);
         return canReplace;
+      },
+      steal: async () => 0,
+    };
+  };
+  /** Boxes on shared machines: slots with the same machine take its cores from each other once busy. */
+  const onMachines = (machines: Record<number, string>): Boxes & { measured: number[] } => {
+    const measured: number[] = [];
+    return {
+      ...boxesOf(),
+      measured,
+      steal: async (_, slot, busy) => {
+        measured.push(slot);
+        const sharing = busy.filter((other) => machines[other] === machines[slot]).length;
+        return Math.round((100 * sharing) / (sharing + 1));
       },
     };
   };
@@ -209,6 +223,39 @@ describe("store, leases & pool claiming", () => {
     expect(await claimPoolSlot(pool(2), boxesOf({ 2: pausing }))).toMatchObject({ slot: 2, dedicated: true });
   });
 
+  test("a lease passes over a box that shares its machine with a busy one", async () => {
+    const boxes = onMachines({ 1: "a", 2: "a", 3: "a", 4: "b" });
+    expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 1, steal: 0 });
+    expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 4, dedicated: true, steal: 0 });
+    expect(boxes.measured).toEqual([1, 2, 3, 4]);
+    // Slots 2 and 3 were let go: both machines are busy now, so the first of them is as good as any.
+    expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 2, dedicated: true, steal: 50 });
+    expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 3, dedicated: true, steal: 67 });
+  });
+
+  test("with every machine busy, a lease takes the least crowded box and lets the others go", async () => {
+    const steals: Record<number, number> = { 1: 75, 2: 40, 3: 60 };
+    const boxes: Boxes = { ...boxesOf(), steal: async (_, slot) => steals[slot] };
+    expect(await claimPoolSlot(pool(3), boxes)).toMatchObject({ slot: 2, dedicated: true, steal: 40 });
+    expect(fs.readdirSync(path.join(tmpDir, "locks"))).toEqual(["osbox-2.pool.lock"]);
+  });
+
+  test("a lease measures at most OSBOX_CPU_TRIES boxes, and none when that is 1", async () => {
+    const boxes = onMachines({});
+    const crowded: Boxes = { ...boxes, steal: async (config, slot, busy) => (await boxes.steal(config, slot, busy), 90) };
+    const cfg = (tries: string) => parseConfig({ OSBOX_CACHE_DIR: tmpDir, OSBOX_MAX_POOL: "9", OSBOX_CPU_TRIES: tries });
+    expect(await claimPoolSlot(cfg("3"), crowded)).toMatchObject({ slot: 1, steal: 90 });
+    expect(boxes.measured).toEqual([1, 2, 3]);
+    const unmeasured = await claimPoolSlot(cfg("1"), crowded);
+    expect(unmeasured).toMatchObject({ slot: 2, dedicated: true });
+    expect(unmeasured?.steal).toBeUndefined();
+    expect(boxes.measured).toEqual([1, 2, 3]);
+  });
+
+  test("a box whose CPU can't be measured is used as it is", async () => {
+    expect(await claimPoolSlot(pool(2), { ...boxesOf(), steal: async () => undefined })).toMatchObject({ slot: 1, dedicated: true });
+  });
+
   test("a lease that has to share skips full boxes and never replaces one", async () => {
     const cfg = pool(2);
     for (let i = 0; i < 2; i++) await claimPoolSlot(cfg, boxesOf());
@@ -230,6 +277,14 @@ describe("store, leases & pool claiming", () => {
     expect(room("1024000 900000 0\n")).toEqual({ kind: "full", id: "id", freeMb: 1000, busy: false });
     expect(room("20480000 12 2\n")).toEqual({ kind: "full", id: "id", freeMb: 20_000, busy: true });
     expect(room("df: error\n")).toEqual({ kind: "unknown", error: "unreadable probe output: df: error" });
+  });
+
+  test("parseSteal reads the CPU time other boxes took between two /proc/stat lines", () => {
+    const cpu = (user: number, idle: number, steal: number) => `cpu  ${user} 0 10 ${idle} 0 0 5 ${steal} 7 0`;
+    expect(parseSteal(`${cpu(100, 900, 50)}\n${cpu(250, 900, 200)}\n`)).toBe(50);
+    expect(parseSteal(`${cpu(100, 900, 50)}\n${cpu(400, 900, 50)}\n`)).toBe(0);
+    expect(parseSteal(`${cpu(1, 1, 1)}\n${cpu(1, 1, 1)}\n`)).toBeUndefined();
+    expect(parseSteal("sh: nproc: not found\n")).toBeUndefined();
   });
 
   test("the probe counts what runs under an SSH session, not idle sessions or what a job left behind", () => {
@@ -403,7 +458,7 @@ describe("event log", () => {
     expect(() => logEvent(cacheDir, { kind: "pause", slot: 1, id: "a" })).not.toThrow();
   });
 
-  const boxes: Boxes = { extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false };
+  const boxes: Boxes = { extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false, steal: async () => 0 };
 
   test("a lease logs its slot, command and how long it held the slot", async () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "2" });

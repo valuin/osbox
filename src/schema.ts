@@ -43,6 +43,8 @@ const EnvSchema = v.object({
   OSBOX_MAX_POOL: v.optional(PositiveInt(1, 32, "a pool size from 1 to 32"), "4"),
   /** A lease skips or replaces a box with less free disk than this. */
   OSBOX_MIN_FREE_MB: v.optional(PositiveInt(0, 1_000_000, "megabytes between 0 and 1000000"), "5000"),
+  /** Free boxes a lease looks at for one with its CPU to itself; 1 takes the first free box unmeasured. */
+  OSBOX_CPU_TRIES: v.optional(PositiveInt(1, 32, "a number of boxes from 1 to 32"), "4"),
   OSBOX_HOST_PREFIX: v.optional(HostPrefix, "osbox"),
   OSBOX_CACHE_DIR: v.optional(
     NonEmpty,
