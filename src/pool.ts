@@ -38,8 +38,17 @@ export interface Boxes {
   replace: (config: Config, slot: SlotNumber, full: FullBox) => Promise<boolean>;
   /** Percent of its CPU time the box loses while it and the boxes of the `busy` slots all compute; undefined when it can't be measured. */
   steal: (config: Config, slot: SlotNumber, busy: readonly SlotNumber[]) => Promise<number | undefined>;
+  /** Starts waking the slot's box and returns at once; the waking outlives this process. */
+  wake: (slot: SlotNumber) => void;
 }
-const liveBoxes: Boxes = { awake: awakeSlots, extend: extendTimeout, room: roomOf, replace: replaceBox, steal: stealOf };
+const liveBoxes: Boxes = {
+  awake: awakeSlots,
+  extend: extendTimeout,
+  room: roomOf,
+  replace: replaceBox,
+  steal: stealOf,
+  wake: (slot) => spawn(OSBOX_BIN, ["up", String(slot)], { detached: true, stdio: "ignore" }).on("error", () => {}).unref(),
+};
 
 /** A box that loses more of its CPU time than this shares its machine's cores with a busy one. */
 const CROWDED_STEAL = 25;
@@ -57,11 +66,13 @@ const freeMbOf = (room: Room): number | undefined => (room.kind === "free" ? roo
  * Claims the first free slot whose box has disk space and its CPU to itself. Providers put several
  * boxes on one machine's cores, so of the first OSBOX_CPU_TRIES free slots a crowded one is passed
  * over, and the least crowded is taken when all are. Running boxes come first, and paused ones only
- * when each of those loses over half its CPU. A slot without a box comes last, as the others still
- * have their checkouts and installs. A full box is replaced when nobody uses it and skipped
- * otherwise. A box that is still pausing or does not answer is taken only when no other slot is
- * free, because waking its slot can take minutes or replace it. With every slot taken, shares the
- * one with the fewest runs whose box has space. Undefined when no box has any.
+ * when each of those loses over half its CPU. A lease that settles for a crowded running box also
+ * starts waking a paused one, so that later leases find the running boxes spread over the machines.
+ * A slot without a box comes last, as the others still have their checkouts and installs. A full box
+ * is replaced when nobody uses it and skipped otherwise. A box that is still pausing or does not
+ * answer is taken only when no other slot is free, because waking its slot can take minutes or
+ * replace it. With every slot taken, shares the one with the fewest runs whose box has space.
+ * Undefined when no box has any.
  */
 export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): Promise<ClaimedSlot | undefined> {
   const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
@@ -83,7 +94,11 @@ export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): P
   };
   for (const slot of queue) {
     if (tries === config.OSBOX_CPU_TRIES) break;
-    if (crowded && crowded.steal <= WAKE_STEAL && asleep(slot)) break;
+    if (crowded && crowded.steal <= WAKE_STEAL && asleep(slot)) {
+      const paused = queue.find((each) => asleep(each) && readSlotState(cacheDir, slotNameOf(prefix, each)));
+      if (paused) boxes.wake(paused);
+      break;
+    }
     const lease = tryAcquireLease(poolLockPath(cacheDir, prefix, slot));
     if (!lease) continue;
     if (countSharers(cacheDir, prefix, slot) === 0) {

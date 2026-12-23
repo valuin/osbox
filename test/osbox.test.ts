@@ -165,6 +165,7 @@ describe("store, leases & pool claiming", () => {
         return canReplace;
       },
       steal: async () => 0,
+      wake: () => {},
     };
   };
   /** Boxes on shared machines: slots with the same machine take its cores from each other once busy. */
@@ -269,6 +270,21 @@ describe("store, leases & pool claiming", () => {
     expect(await claimPoolSlot(pool(4), boxes({ 1: 0, 2: 80, 3: 51, 4: 0 }))).toMatchObject({ slot: 1, dedicated: true, steal: 0 });
     expect(looked).toEqual([2, 3, 1]);
     expect(fs.readdirSync(path.join(tmpDir, "locks"))).toEqual(["osbox-1.pool.lock"]);
+  });
+
+  test("a lease that settles for a crowded box wakes a paused one, until the running boxes cover the machines", async () => {
+    const running = new Set([2, 3]);
+    const boxes = { ...onMachines({ 2: "a", 3: "a", 4: "b" }), awake: async () => running, wake: (slot: number) => void running.add(slot) };
+    for (const slot of [2, 3, 4]) writeSlotState(tmpDir, `osbox-${slot}`, { id: `box-${slot}`, host: "h", slot, updatedAt: 1 });
+    const pair = async () => {
+      const claims = [await claimPoolSlot(pool(5), boxes), await claimPoolSlot(pool(5), boxes)];
+      for (const claim of claims) claim?.lease.release();
+      return claims.map((claim) => [claim?.slot, claim?.steal]);
+    };
+    expect(await pair()).toEqual([[2, 0], [3, 50]]);
+    expect([...running]).toEqual([2, 3, 4]);
+    expect(await pair()).toEqual([[2, 0], [4, 0]]);
+    expect([...running]).toEqual([2, 3, 4]);
   });
 
   test("a lease measures at most OSBOX_CPU_TRIES boxes, and none when that is 1", async () => {
@@ -532,7 +548,7 @@ describe("event log", () => {
     expect(() => logEvent(cacheDir, { kind: "pause", slot: 1, id: "a" })).not.toThrow();
   });
 
-  const boxes: Boxes = { awake: async () => undefined, extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false, steal: async () => 0 };
+  const boxes: Boxes = { awake: async () => undefined, extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false, steal: async () => 0, wake: () => {} };
 
   test("a lease logs its slot, command and how long it held the slot", async () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "2" });
