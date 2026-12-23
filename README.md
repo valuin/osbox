@@ -72,7 +72,7 @@ For a canary, use a separate host prefix and one slot. Exercise the frozen priva
 
 ## Pooling from your own tool
 
-`osbox lease` is the primitive. It locks the first free slot whose box has disk space and its CPU to itself (a slot without a box comes last), runs your command with these set, and unlocks the slot when the command exits, even on Ctrl-C:
+`osbox lease` is the primitive. It locks the first free slot whose box has disk space and its CPU to itself (a slot without a box comes last, and one whose box does not answer within 8 s is a last resort), runs your command with these set, and unlocks the slot when the command exits, even on Ctrl-C:
 
 | Variable | Example | Meaning |
 |---|---|---|

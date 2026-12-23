@@ -49,9 +49,9 @@ const freeMbOf = (room: Room): number | undefined => (room.kind === "free" ? roo
  * boxes on one machine's cores, so of the first OSBOX_CPU_TRIES free slots a crowded one is passed
  * over, and the least crowded is taken when all are. A slot without a box comes last, as the others
  * still have their checkouts and installs. A full box is replaced when nobody uses it and skipped
- * otherwise. A box still pausing is taken only when no other slot is free, because waking its slot
- * replaces it. With every slot taken, shares the one with the fewest runs whose box has space.
- * Undefined when no box has any.
+ * otherwise. A box that is still pausing or does not answer is taken only when no other slot is
+ * free, because waking its slot can take minutes or replace it. With every slot taken, shares the
+ * one with the fewest runs whose box has space. Undefined when no box has any.
  */
 export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): Promise<ClaimedSlot | undefined> {
   const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
@@ -60,13 +60,13 @@ export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): P
   const skip = (slot: SlotNumber, { id, freeMb, busy }: FullBox) =>
     logEvent(cacheDir, { kind: "full", slot, id, freeMb, busy, action: "skipped" });
 
-  let pausing: ClaimedSlot | undefined;
+  let silent: ClaimedSlot | undefined;
   let crowded: (ClaimedSlot & { steal: number }) | undefined;
   let tries = 0;
   const queue = [...slots];
   const missing = new Set<SlotNumber>();
   const take = (claimed: ClaimedSlot): ClaimedSlot => {
-    for (const other of [pausing, crowded]) if (other !== claimed) other?.lease.release();
+    for (const other of [silent, crowded]) if (other !== claimed) other?.lease.release();
     return claimed;
   };
   for (const slot of queue) {
@@ -81,11 +81,11 @@ export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): P
       } else if (room.kind === "none" && !missing.has(slot)) {
         missing.add(slot);
         queue.push(slot);
-      } else if (room.kind !== "pausing") {
+      } else if (room.kind !== "pausing" && room.kind !== "unknown") {
         const claimed: ClaimedSlot = { slot, dedicated: true, lease, freeMb: freeMbOf(room) };
-        if (config.OSBOX_CPU_TRIES === 1 || room.kind === "unknown") return take(claimed);
+        if (config.OSBOX_CPU_TRIES === 1) return take(claimed);
         tries++;
-        const mine = [slot, crowded?.slot, pausing?.slot];
+        const mine = [slot, crowded?.slot, silent?.slot];
         const busy = slots.filter((other) => !mine.includes(other) && runsOn(other) > 0);
         const steal = await boxes.steal(config, slot, busy);
         if (steal === undefined || steal <= CROWDED_STEAL) return take({ ...claimed, steal });
@@ -97,15 +97,15 @@ export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): P
           crowded = { ...claimed, steal };
         }
         continue;
-      } else if (!pausing) {
-        pausing = { slot, dedicated: true, lease };
+      } else if (!silent) {
+        silent = { slot, dedicated: true, lease };
         continue;
       }
     }
     lease.release();
   }
   if (crowded) return take(crowded);
-  if (pausing) return pausing;
+  if (silent) return silent;
 
   const runs = new Map(slots.map((slot) => [slot, runsOn(slot)]));
   for (const slot of slots.toSorted((a, b) => runs.get(a)! - runs.get(b)!)) {

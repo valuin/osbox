@@ -214,8 +214,7 @@ describe("store, leases & pool claiming", () => {
     expect(await claimPoolSlot(pool(2), boxesOf({ 1: full(false) }, false))).toMatchObject({ slot: 2 });
   });
 
-  test("a box still pausing is passed over, and used only when no other slot is free", async () => {
-    const pausing: Room = { kind: "pausing" };
+  test.each<Room>([{ kind: "pausing" }, { kind: "unknown", error: "no answer" }])("a $kind box is passed over, and used only when no other slot is free", async (pausing) => {
     const first = (await claimPoolSlot(pool(2), boxesOf({ 1: pausing })))!;
     expect(first).toMatchObject({ slot: 2, dedicated: true });
     // Slot 1 was let go again, though slot 2 is held.
@@ -311,7 +310,7 @@ describe("store, leases & pool claiming", () => {
 
 /** Stands in for the provider's API; `handle` answers one request with a status, a body and headers. */
 async function withProvider<T>(
-  handle: (method: string, url: URL, req: Request) => { status?: number; body?: unknown; headers?: Record<string, string> } | Response,
+  handle: (method: string, url: URL, req: Request) => { status?: number; body?: unknown; headers?: Record<string, string> } | Response | Promise<Response>,
   fn: (run: (...args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>, cacheDir: string, asked: string[]) => Promise<T>,
 ): Promise<T> {
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "osbox-api-"));
@@ -322,7 +321,7 @@ async function withProvider<T>(
       const url = new URL(req.url);
       asked.push(`${req.method} ${url.pathname}`);
       const reply = handle(req.method, url, req);
-      if (reply instanceof Response) return reply;
+      if (reply instanceof Response || reply instanceof Promise) return reply;
       const { status = 200, body = {}, headers } = reply;
       return status === 204 ? new Response(null, { status }) : Response.json(body, { status, headers });
     },
@@ -379,8 +378,8 @@ describe("provider calls", () => {
       },
     ));
 
-  test("a box that stopped before it could be resumed is killed once another takes its slot", () => {
-    // One command in a box, as envd answers it: started, "ok" on stdout, exit 0.
+  /** One command in a box, as envd answers it: started, `stdout`, exit 0. */
+  const ran = (stdout: string) => {
     const frame = (message: object, flags = 0) => {
       const json = Buffer.from(JSON.stringify(message));
       const head = Buffer.alloc(5);
@@ -388,18 +387,38 @@ describe("provider calls", () => {
       head.writeUInt32BE(json.length, 1);
       return Buffer.concat([head, json]);
     };
-    const ranOk = Buffer.concat([
+    const events = [
       frame({ event: { start: { pid: 1 } } }),
-      frame({ event: { data: { stdout: Buffer.from("ok\n").toString("base64") } } }),
+      frame({ event: { data: { stdout: Buffer.from(stdout).toString("base64") } } }),
       frame({ event: { end: { exited: true, status: "exit status 0" } } }),
       frame({}, 2),
-    ]);
+    ];
+    return new Response(Buffer.concat(events), { headers: { "content-type": "application/connect+json" } });
+  };
+
+  test("a lease leaves a box that stops answering for the next one", () =>
+    withProvider(
+      (_, url) => {
+        if (url.pathname.includes("/silent")) return new Promise(() => {});
+        return url.pathname.startsWith("/process.Process/") ? ran("20000 900000 0\n") : { body: box("awake", "osbox", "2") };
+      },
+      async (run, cacheDir) => {
+        fs.writeFileSync(path.join(cacheDir, "ssh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        writeSlotState(cacheDir, "osbox-1", { id: "silent", host: "h", slot: 1, updatedAt: 1 });
+        writeSlotState(cacheDir, "osbox-2", { id: "awake", host: "h", slot: 2, updatedAt: 1 });
+        const started = Date.now();
+        expect((await run("lease", "--", "sh", "-c", 'echo "$OSBOX_HOST"')).stdout).toBe("osbox-2\n");
+        expect(Date.now() - started).toBeLessThan(20_000);
+      },
+    ), 60_000);
+
+  test("a box that stopped before it could be resumed is killed once another takes its slot", () => {
     let dir = "";
     return withProvider(
       (method, url, req) => {
         if (url.pathname.startsWith("/process.Process/")) {
           if (req.headers.get("e2b-sandbox-id") === "stopped") return { status: 502, body: { code: 502, message: "The sandbox was not found" } };
-          return new Response(ranOk, { headers: { "content-type": "application/connect+json" } });
+          return ran("ok\n");
         }
         if (method === "DELETE") return { status: 204 };
         if (url.pathname.endsWith("/sandboxes")) {

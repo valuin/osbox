@@ -154,6 +154,18 @@ export async function extendTimeout(config: Config, slot: SlotNumber): Promise<v
   await Sandbox.setTimeout(cached.id, config.OSBOX_IDLE_MS, { apiKey: resolveApiKey(config), domain: config.E2B_DOMAIN });
 }
 
+/** A paused box answers within 3 s. */
+const ANSWER_MS = 8_000;
+
+/**
+ * Runs a short command in a box, resuming it when paused, and gives up on a box that is too slow.
+ * Under Node the SDK's retries lose its request timeout (e2b 2.68), so this asks once.
+ */
+async function ask(config: Config, id: string, cmd: string): Promise<string> {
+  const sbx = await Sandbox.connect(id, { timeoutMs: config.OSBOX_IDLE_MS, requestTimeoutMs: ANSWER_MS, retries: 0 });
+  return (await sbx.commands.run(cmd, { timeoutMs: ANSWER_MS })).stdout;
+}
+
 /** What a lease learns about a slot's box before it uses it. */
 export type Room =
   /** No box yet, or the provider no longer has it: waking the slot creates a fresh one. */
@@ -163,7 +175,7 @@ export type Room =
   | { kind: "full"; id: string; freeMb: number; busy: boolean }
   /** The provider is still pausing it: it takes no commands for minutes, then is paused or lost. */
   | { kind: "pausing" }
-  /** The box did not answer, so waking the slot decides whether it works. */
+  /** The box did not answer in time, so waking the slot decides whether it works. */
   | { kind: "unknown"; error: string };
 
 export type FullBox = Extract<Room, { kind: "full" }>;
@@ -196,9 +208,7 @@ export async function roomOf(config: Config, slot: SlotNumber): Promise<Room> {
   if (!cached) return { kind: "none" };
   try {
     applyApiEnv(config);
-    const sbx = await Sandbox.connect(cached.id, { timeoutMs: config.OSBOX_IDLE_MS, requestTimeoutMs: 20_000 });
-    const { stdout } = await sbx.commands.run(PROBE, { timeoutMs: 10_000 });
-    return parseRoom(cached.id, stdout, config.OSBOX_MIN_FREE_MB);
+    return parseRoom(cached.id, await ask(config, cached.id, PROBE), config.OSBOX_MIN_FREE_MB);
   } catch (error) {
     if (error instanceof SandboxNotFoundError) {
       logEvent(config.OSBOX_CACHE_DIR, { kind: "gone", slot, id: cached.id });
@@ -237,10 +247,7 @@ export function parseSteal(out: string): number | undefined {
  */
 export async function stealOf(config: Config, slot: SlotNumber, busy: readonly SlotNumber[]): Promise<number | undefined> {
   const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
-  const burst = async (id: string) => {
-    const sbx = await Sandbox.connect(id, { timeoutMs: config.OSBOX_IDLE_MS, requestTimeoutMs: 20_000 });
-    return (await sbx.commands.run(BURST, { timeoutMs: 10_000 })).stdout;
-  };
+  const burst = (id: string) => ask(config, id, BURST);
   try {
     applyApiEnv(config);
     if (!readSlotState(cacheDir, slotNameOf(prefix, slot))) await cmdUp(config, slot);
