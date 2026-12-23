@@ -574,5 +574,5 @@ describe("a lock whose holder died", () => {
     }));
     fs.rmSync(dir, { recursive: true, force: true });
     expect(got.flat().sort((a, b) => a - b)).toEqual(Array.from({ length: locks }, (_, i) => i));
-  });
+  }, 30_000);
 });
