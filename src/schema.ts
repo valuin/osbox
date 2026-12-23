@@ -39,10 +39,12 @@ const EnvSchema = v.object({
   E2B_API_KEY: v.optional(NonEmpty),
   OSBOX_KEY_FILE: v.optional(NonEmpty, path.join(os.homedir(), ".config/openscale/api-key")),
   OSBOX_TEMPLATE: v.optional(NonEmpty, "osbox"),
-  OSBOX_IDLE_MS: v.optional(PositiveInt(30_000, 24 * 3600_000, "milliseconds between 30000 and 86400000"), "300000"),
+  OSBOX_IDLE_MS: v.optional(PositiveInt(30_000, 24 * 3600_000, "milliseconds between 30000 and 86400000"), "1800000"),
   OSBOX_MAX_POOL: v.optional(PositiveInt(1, 32, "a pool size from 1 to 32"), "4"),
   /** A lease skips or replaces a box with less free disk than this. */
   OSBOX_MIN_FREE_MB: v.optional(PositiveInt(0, 1_000_000, "megabytes between 0 and 1000000"), "5000"),
+  /** Free boxes a lease looks at for one with its CPU to itself; 1 takes the first free box unmeasured. */
+  OSBOX_CPU_TRIES: v.optional(PositiveInt(1, 32, "a number of boxes from 1 to 32"), "4"),
   OSBOX_HOST_PREFIX: v.optional(HostPrefix, "osbox"),
   OSBOX_CACHE_DIR: v.optional(
     NonEmpty,

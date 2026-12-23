@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 
 import { logEvent, shortArgv } from "../src/events.ts";
 import { type Boxes, claimPoolSlot, cmdLease, keepAwake, leaseEnvOf, NO_ROOM } from "../src/pool.ts";
-import { parseRoom, PROBE, type Room } from "../src/sandbox.ts";
+import { parseRoom, parseSteal, PROBE, type Room } from "../src/sandbox.ts";
 import { parseCli, parseConfig, resolveApiKey, resolveSshPubKey, slotNameOf } from "../src/schema.ts";
 import {
   listCachedSlots,
@@ -24,7 +25,7 @@ describe("schema & config parsing", () => {
     const cfg = parseConfig({});
     expect(cfg.E2B_DOMAIN).toBe("sandbox.openscale.so");
     expect(cfg.OSBOX_TEMPLATE).toBe("osbox");
-    expect(cfg.OSBOX_IDLE_MS).toBe(300_000);
+    expect(cfg.OSBOX_IDLE_MS).toBe(1_800_000);
     expect(cfg.OSBOX_MAX_POOL).toBe(4);
     expect(cfg.OSBOX_HOST_PREFIX).toBe("osbox");
     expect(cfg.OSBOX_PLAYWRIGHT).toEqual(["playwright@1.65.0"]);
@@ -151,16 +152,32 @@ describe("store, leases & pool claiming", () => {
     expect(order).toEqual(["a-start", "a-end", "b-start", "b-end"]);
   });
 
-  /** Boxes that all have space, but for the slots `rooms` names; `replaced` lists the slots replaced. */
+  /** Boxes that all have space and their CPU to themselves, but for the slots `rooms` names; `replaced` lists the slots replaced. */
   const boxesOf = (rooms: Record<number, Room> = {}, canReplace = true): Boxes & { replaced: number[] } => {
     const replaced: number[] = [];
     return {
       replaced,
+      awake: async () => undefined,
       extend: async () => {},
       room: async (_, slot) => rooms[slot] ?? { kind: "free", freeMb: 20_000 },
       replace: async (_, slot) => {
         if (canReplace) replaced.push(slot);
         return canReplace;
+      },
+      steal: async () => 0,
+      wake: () => {},
+    };
+  };
+  /** Boxes on shared machines: slots with the same machine take its cores from each other once busy. */
+  const onMachines = (machines: Record<number, string>): Boxes & { measured: number[] } => {
+    const measured: number[] = [];
+    return {
+      ...boxesOf(),
+      measured,
+      steal: async (_, slot, busy) => {
+        measured.push(slot);
+        const sharing = busy.filter((other) => machines[other] === machines[slot]).length;
+        return Math.round((100 * sharing) / (sharing + 1));
       },
     };
   };
@@ -199,14 +216,91 @@ describe("store, leases & pool claiming", () => {
     expect(await claimPoolSlot(pool(2), boxesOf({ 1: full(false) }, false))).toMatchObject({ slot: 2 });
   });
 
-  test("a box still pausing is passed over, and used only when no other slot is free", async () => {
-    const pausing: Room = { kind: "pausing" };
+  test.each<Room>([{ kind: "pausing" }, { kind: "unknown", error: "no answer" }])("a $kind box is passed over, and used only when no other slot is free", async (pausing) => {
     const first = (await claimPoolSlot(pool(2), boxesOf({ 1: pausing })))!;
     expect(first).toMatchObject({ slot: 2, dedicated: true });
     // Slot 1 was let go again, though slot 2 is held.
     expect(await claimPoolSlot(pool(2), boxesOf())).toMatchObject({ slot: 1, dedicated: true });
     first.lease.release();
     expect(await claimPoolSlot(pool(2), boxesOf({ 2: pausing }))).toMatchObject({ slot: 2, dedicated: true });
+  });
+
+  test("a slot without a box is taken once no slot with one is free", async () => {
+    const boxes = boxesOf({ 1: { kind: "none" }, 3: { kind: "none" } });
+    const taken: unknown[] = [];
+    for (let i = 0; i < 4; i++) taken.push((await claimPoolSlot(pool(4), boxes))?.slot);
+    expect(taken).toEqual([2, 4, 1, 3]);
+  });
+
+  test("a lease passes over a box that shares its machine with a busy one", async () => {
+    const boxes = onMachines({ 1: "a", 2: "a", 3: "a", 4: "b" });
+    expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 1, steal: 0 });
+    expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 4, dedicated: true, steal: 0 });
+    expect(boxes.measured).toEqual([1, 2, 3, 4]);
+    // Slots 2 and 3 were let go: both machines are busy now, so the first of them is as good as any.
+    expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 2, dedicated: true, steal: 50 });
+    expect(await claimPoolSlot(pool(4), boxes)).toMatchObject({ slot: 3, dedicated: true, steal: 67 });
+  });
+
+  test("with every machine busy, a lease takes the least crowded box and lets the others go", async () => {
+    const steals: Record<number, number> = { 1: 75, 2: 40, 3: 60 };
+    const boxes: Boxes = { ...boxesOf(), steal: async (_, slot) => steals[slot] };
+    expect(await claimPoolSlot(pool(3), boxes)).toMatchObject({ slot: 2, dedicated: true, steal: 40 });
+    expect(fs.readdirSync(path.join(tmpDir, "locks"))).toEqual(["osbox-2.pool.lock"]);
+  });
+
+  test("running boxes are taken before paused ones", async () => {
+    const boxes: Boxes = { ...boxesOf(), awake: async () => new Set([3, 4]) };
+    const taken: unknown[] = [];
+    for (let i = 0; i < 4; i++) taken.push((await claimPoolSlot(pool(4), boxes))?.slot);
+    expect(taken).toEqual([3, 4, 1, 2]);
+  });
+
+  test("a paused box is woken only when every running one loses over half its CPU", async () => {
+    const looked: number[] = [];
+    const boxes = (steals: Record<number, number>): Boxes => ({
+      ...boxesOf(),
+      awake: async () => new Set([2, 3]),
+      steal: async (_, slot) => (looked.push(slot), steals[slot]),
+    });
+    const crowded = await claimPoolSlot(pool(4), boxes({ 1: 0, 2: 50, 3: 45, 4: 0 }));
+    expect(crowded).toMatchObject({ slot: 3, dedicated: true, steal: 45 });
+    expect(looked.splice(0)).toEqual([2, 3]);
+    crowded!.lease.release();
+    expect(await claimPoolSlot(pool(4), boxes({ 1: 0, 2: 80, 3: 51, 4: 0 }))).toMatchObject({ slot: 1, dedicated: true, steal: 0 });
+    expect(looked).toEqual([2, 3, 1]);
+    expect(fs.readdirSync(path.join(tmpDir, "locks"))).toEqual(["osbox-1.pool.lock"]);
+  });
+
+  test("a lease that settles for a crowded box wakes a paused one, until the running boxes cover the machines", async () => {
+    const running = new Set([2, 3]);
+    const boxes = { ...onMachines({ 2: "a", 3: "a", 4: "b" }), awake: async () => running, wake: (slot: number) => void running.add(slot) };
+    for (const slot of [2, 3, 4]) writeSlotState(tmpDir, `osbox-${slot}`, { id: `box-${slot}`, host: "h", slot, updatedAt: 1 });
+    const pair = async () => {
+      const claims = [await claimPoolSlot(pool(5), boxes), await claimPoolSlot(pool(5), boxes)];
+      for (const claim of claims) claim?.lease.release();
+      return claims.map((claim) => [claim?.slot, claim?.steal]);
+    };
+    expect(await pair()).toEqual([[2, 0], [3, 50]]);
+    expect([...running]).toEqual([2, 3, 4]);
+    expect(await pair()).toEqual([[2, 0], [4, 0]]);
+    expect([...running]).toEqual([2, 3, 4]);
+  });
+
+  test("a lease measures at most OSBOX_CPU_TRIES boxes, and none when that is 1", async () => {
+    const boxes = onMachines({});
+    const crowded: Boxes = { ...boxes, steal: async (config, slot, busy) => (await boxes.steal(config, slot, busy), 90) };
+    const cfg = (tries: string) => parseConfig({ OSBOX_CACHE_DIR: tmpDir, OSBOX_MAX_POOL: "9", OSBOX_CPU_TRIES: tries });
+    expect(await claimPoolSlot(cfg("3"), crowded)).toMatchObject({ slot: 1, steal: 90 });
+    expect(boxes.measured).toEqual([1, 2, 3]);
+    const unmeasured = await claimPoolSlot(cfg("1"), crowded);
+    expect(unmeasured).toMatchObject({ slot: 2, dedicated: true });
+    expect(unmeasured?.steal).toBeUndefined();
+    expect(boxes.measured).toEqual([1, 2, 3]);
+  });
+
+  test("a box whose CPU can't be measured is used as it is", async () => {
+    expect(await claimPoolSlot(pool(2), { ...boxesOf(), steal: async () => undefined })).toMatchObject({ slot: 1, dedicated: true });
   });
 
   test("a lease that has to share skips full boxes and never replaces one", async () => {
@@ -232,23 +326,35 @@ describe("store, leases & pool claiming", () => {
     expect(room("df: error\n")).toEqual({ kind: "unknown", error: "unreadable probe output: df: error" });
   });
 
-  test("the probe counts what runs under an SSH session, not idle sessions or what a job left behind", () => {
+  test("parseSteal reads the CPU time other boxes took between two /proc/stat lines", () => {
+    const cpu = (user: number, idle: number, steal: number) => `cpu  ${user} 0 10 ${idle} 0 0 5 ${steal} 7 0`;
+    expect(parseSteal(`${cpu(100, 900, 50)}\n${cpu(250, 900, 200)}\n`)).toBe(50);
+    expect(parseSteal(`${cpu(100, 900, 50)}\n${cpu(400, 900, 50)}\n`)).toBe(0);
+    expect(parseSteal(`${cpu(1, 1, 1)}\n${cpu(1, 1, 1)}\n`)).toBeUndefined();
+    expect(parseSteal("sh: nproc: not found\n")).toBeUndefined();
+  });
+
+  test("the probe counts what runs under an SSH session, and gives a disk that takes no writes no free space", () => {
     const bin = path.join(tmpDir, "bin");
     fs.mkdirSync(bin);
     fs.writeFileSync(path.join(bin, "df"), '#!/bin/sh\necho head\n[ "$1" = -Pk ] && echo "/dev/vda 9 9 5120 1% /" || echo "/dev/vda 9 9 777 1% /"\n', { mode: 0o755 });
-    const probe = (ps: string) => {
+    const probe = (ps: string, home = tmpDir) => {
       fs.writeFileSync(path.join(bin, "ps"), `#!/bin/sh\ncat <<'X'\n${ps}\nX\n`, { mode: 0o755 });
-      return spawnSync("sh", ["-c", PROBE], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } }).stdout;
+      return spawnSync("sh", ["-c", PROBE], { encoding: "utf8", env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` } }).stdout;
     };
     const idle = " 1 0 init\n 10 1 sshd\n 11 10 sshd\n 12 11 sshd\n 20 1 websocat\n 30 1 bun";
     expect(probe(idle)).toBe("5120 777 0\n");
     expect(probe(`${idle}\n 13 12 bash\n 14 13 bun`)).toBe("5120 777 1\n");
+
+    const readOnly = path.join(tmpDir, "read-only");
+    fs.mkdirSync(readOnly, { mode: 0o555 });
+    expect(probe(idle, readOnly)).toBe("0 777 0\n");
   });
 });
 
 /** Stands in for the provider's API; `handle` answers one request with a status, a body and headers. */
 async function withProvider<T>(
-  handle: (method: string, url: URL, req: Request) => { status?: number; body?: unknown; headers?: Record<string, string> } | Response,
+  handle: (method: string, url: URL, req: Request) => { status?: number; body?: unknown; headers?: Record<string, string> } | Response | Promise<Response>,
   fn: (run: (...args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>, cacheDir: string, asked: string[]) => Promise<T>,
 ): Promise<T> {
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "osbox-api-"));
@@ -259,7 +365,7 @@ async function withProvider<T>(
       const url = new URL(req.url);
       asked.push(`${req.method} ${url.pathname}`);
       const reply = handle(req.method, url, req);
-      if (reply instanceof Response) return reply;
+      if (reply instanceof Response || reply instanceof Promise) return reply;
       const { status = 200, body = {}, headers } = reply;
       return status === 204 ? new Response(null, { status }) : Response.json(body, { status, headers });
     },
@@ -303,6 +409,24 @@ describe("provider calls", () => {
       },
     ));
 
+  test.each([
+    ["is still pausing when the connection drops counts as paused", () => new Response(new ReadableStream({ start: (c) => c.error(new Error("dropped")) })), "paused osbox-1 (b1)\n", 2],
+    ["the provider refuses to pause is reported at once", () => ({ status: 500, body: { code: 500, message: "no space" } }), "pause osbox-1: 500: no space\n", 0],
+  ])("a box that %s", (_, answer, said, looks) => {
+    let looked = 0;
+    return withProvider(
+      (method, url) => {
+        if (url.pathname.endsWith("/pause")) return answer();
+        return { body: { ...box("b1", "osbox", "1"), state: method === "GET" && ++looked > 1 ? "paused" : "running" } };
+      },
+      async (run, cacheDir) => {
+        writeSlotState(cacheDir, "osbox-1", { id: "b1", host: "h", slot: 1, updatedAt: 1 });
+        expect((await run("pause", "1")).stderr).toBe(said);
+        expect(looked).toBe(looks);
+      },
+    );
+  });
+
   test("down all asks only for its own prefix's boxes", () =>
     withProvider(
       (method, url) => {
@@ -316,8 +440,8 @@ describe("provider calls", () => {
       },
     ));
 
-  test("a box that stopped before it could be resumed is killed once another takes its slot", () => {
-    // One command in a box, as envd answers it: started, "ok" on stdout, exit 0.
+  /** One command in a box, as envd answers it: started, `stdout`, exit 0. */
+  const ran = (stdout: string) => {
     const frame = (message: object, flags = 0) => {
       const json = Buffer.from(JSON.stringify(message));
       const head = Buffer.alloc(5);
@@ -325,18 +449,57 @@ describe("provider calls", () => {
       head.writeUInt32BE(json.length, 1);
       return Buffer.concat([head, json]);
     };
-    const ranOk = Buffer.concat([
+    const events = [
       frame({ event: { start: { pid: 1 } } }),
-      frame({ event: { data: { stdout: Buffer.from("ok\n").toString("base64") } } }),
+      frame({ event: { data: { stdout: Buffer.from(stdout).toString("base64") } } }),
       frame({ event: { end: { exited: true, status: "exit status 0" } } }),
       frame({}, 2),
-    ]);
+    ];
+    return new Response(Buffer.concat(events), { headers: { "content-type": "application/connect+json" } });
+  };
+
+  test("a lease leaves a box that stops answering for the next one", () =>
+    withProvider(
+      (_, url) => {
+        if (url.pathname.includes("/silent")) return new Promise(() => {});
+        return url.pathname.startsWith("/process.Process/") ? ran("20000 900000 0\n") : { body: box("awake", "osbox", "2") };
+      },
+      async (run, cacheDir) => {
+        fs.writeFileSync(path.join(cacheDir, "ssh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        writeSlotState(cacheDir, "osbox-1", { id: "silent", host: "h", slot: 1, updatedAt: 1 });
+        writeSlotState(cacheDir, "osbox-2", { id: "awake", host: "h", slot: 2, updatedAt: 1 });
+        const started = Date.now();
+        expect((await run("lease", "--", "sh", "-c", 'echo "$OSBOX_HOST"')).stdout).toBe("osbox-2\n");
+        expect(Date.now() - started).toBeLessThan(20_000);
+      },
+    ), 60_000);
+
+  test.each([
+    ["takes a running box before a paused one", 200, "osbox-2\n"],
+    ["takes boxes in order when the provider doesn't say which run", 500, "osbox-1\n"],
+  ])("a lease %s", (_, status, taken) =>
+    withProvider(
+      (_, url) => {
+        if (url.pathname.startsWith("/process.Process/")) return ran("20000000 900000 0\n");
+        if (!url.pathname.endsWith("/sandboxes")) return { body: box(url.pathname.split("/")[2]!, "osbox", "1") };
+        const mine = decodeURIComponent(url.searchParams.get("metadata") ?? "").includes("prefix=osbox");
+        return { status, body: mine && url.searchParams.get("state") === "running" ? [box("awake", "osbox", "2")] : [] };
+      },
+      async (run, cacheDir) => {
+        fs.writeFileSync(path.join(cacheDir, "ssh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        writeSlotState(cacheDir, "osbox-1", { id: "asleep", host: "h", slot: 1, updatedAt: 1 });
+        writeSlotState(cacheDir, "osbox-2", { id: "awake", host: "h", slot: 2, updatedAt: 1 });
+        expect((await run("lease", "--", "sh", "-c", 'echo "$OSBOX_HOST"')).stdout).toBe(taken);
+      },
+    ), 30_000);
+
+  test("a box that stopped before it could be resumed is killed once another takes its slot", () => {
     let dir = "";
     return withProvider(
       (method, url, req) => {
         if (url.pathname.startsWith("/process.Process/")) {
           if (req.headers.get("e2b-sandbox-id") === "stopped") return { status: 502, body: { code: 502, message: "The sandbox was not found" } };
-          return new Response(ranOk, { headers: { "content-type": "application/connect+json" } });
+          return ran("ok\n");
         }
         if (method === "DELETE") return { status: 204 };
         if (url.pathname.endsWith("/sandboxes")) {
@@ -403,7 +566,7 @@ describe("event log", () => {
     expect(() => logEvent(cacheDir, { kind: "pause", slot: 1, id: "a" })).not.toThrow();
   });
 
-  const boxes: Boxes = { extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false };
+  const boxes: Boxes = { awake: async () => undefined, extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false, steal: async () => 0, wake: () => {} };
 
   test("a lease logs its slot, command and how long it held the slot", async () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "2" });
@@ -489,4 +652,27 @@ describe("event log", () => {
   test("long argv words are cut", () => {
     expect(shortArgv(["sh", "x".repeat(500)])).toEqual(["sh", `${"x".repeat(120)}…`]);
   });
+});
+
+describe("a lock whose holder died", () => {
+  test("goes to one of the processes that want it at once", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "osbox-race-"));
+    const locks = 400;
+    // No process has this pid: it is over every system's limit.
+    for (let i = 0; i < locks; i++) fs.writeFileSync(path.join(dir, `${i}.lock`), JSON.stringify({ pid: 99_999_999, startedAt: 1, nonce: `dead-${i}` }));
+    const racer = `
+      const { tryAcquireLease } = await import(${JSON.stringify(path.join(import.meta.dir, "../src/store.ts"))});
+      while (Date.now() < Number(process.argv[1]));
+      const got = [];
+      for (let i = 0; i < ${locks}; i++) if (tryAcquireLease(${JSON.stringify(dir)} + "/" + i + ".lock")) got.push(i);
+      console.log(got.join(" "));
+      setTimeout(() => {}, 1500);`;
+    const start = String(Date.now() + 700);
+    const got = await Promise.all(Array.from({ length: 6 }, async () => {
+      const { stdout } = await promisify(execFile)("node", ["--input-type=module", "-e", racer, start]);
+      return stdout.trim().split(" ").filter(Boolean).map(Number);
+    }));
+    fs.rmSync(dir, { recursive: true, force: true });
+    expect(got.flat().sort((a, b) => a - b)).toEqual(Array.from({ length: locks }, (_, i) => i));
+  }, 30_000);
 });

@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { logEvent, shortArgv, traceparent } from "./events.ts";
-import { cmdUp, extendTimeout, type FullBox, replaceBox, type Room, roomOf } from "./sandbox.ts";
+import { awakeSlots, cmdUp, extendTimeout, type FullBox, replaceBox, type Room, roomOf, stealOf } from "./sandbox.ts";
 import { type Config, type SlotNumber, slotNameOf } from "./schema.ts";
 import { countSharers, type HeldLease, isHeld, poolLockPath, readSlotState, shareSlot, tryAcquireLease, upLockPath, withLease } from "./store.ts";
 
@@ -21,6 +21,8 @@ export interface ClaimedSlot {
   lease: HeldLease;
   /** Free disk in its box when claimed, when known. */
   freeMb?: number;
+  /** Percent of its CPU time other boxes took when claimed, when measured. */
+  steal?: number;
 }
 
 /** Moves a slot's sandbox timeout forward. */
@@ -28,33 +30,75 @@ export type Extend = (config: Config, slot: SlotNumber) => Promise<void>;
 
 /** What a lease asks of the boxes themselves; `liveBoxes` outside tests. */
 export interface Boxes {
+  /** The slots whose boxes are running, not paused; undefined when the provider doesn't say. */
+  awake: (config: Config) => Promise<ReadonlySet<SlotNumber> | undefined>;
   extend: Extend;
   room: (config: Config, slot: SlotNumber) => Promise<Room>;
   /** Swaps a full box nobody uses for a fresh one; false when it was left alone. */
   replace: (config: Config, slot: SlotNumber, full: FullBox) => Promise<boolean>;
+  /** Percent of its CPU time the box loses while it and the boxes of the `busy` slots all compute; undefined when it can't be measured. */
+  steal: (config: Config, slot: SlotNumber, busy: readonly SlotNumber[]) => Promise<number | undefined>;
+  /** Starts waking the slot's box and returns at once; the waking outlives this process. */
+  wake: (slot: SlotNumber) => void;
 }
-const liveBoxes: Boxes = { extend: extendTimeout, room: roomOf, replace: replaceBox };
+const liveBoxes: Boxes = {
+  awake: awakeSlots,
+  extend: extendTimeout,
+  room: roomOf,
+  replace: replaceBox,
+  steal: stealOf,
+  wake: (slot) => spawn(OSBOX_BIN, ["up", String(slot)], { detached: true, stdio: "ignore" }).on("error", () => {}).unref(),
+};
+
+/** A box that loses more of its CPU time than this shares its machine's cores with a busy one. */
+const CROWDED_STEAL = 25;
+
+/**
+ * No box is woken while a running one loses this much or less. On OpenScale the first job in a
+ * woken box takes about 65 s longer, as its memory comes back from the snapshot piece by piece,
+ * and a job has to run for over a minute to lose that much to a neighbour.
+ */
+const WAKE_STEAL = 50;
 
 const freeMbOf = (room: Room): number | undefined => (room.kind === "free" ? room.freeMb : undefined);
 
 /**
- * Claims the first free slot whose box has disk space. A full box is replaced when nobody uses it
- * and skipped otherwise. A box still pausing is taken only when no other slot is free, because waking
- * its slot replaces it. With every slot taken, shares the one with the fewest runs whose box has
- * space. Undefined when no box has any.
+ * Claims the first free slot whose box has disk space and its CPU to itself. Providers put several
+ * boxes on one machine's cores, so of the first OSBOX_CPU_TRIES free slots a crowded one is passed
+ * over, and the least crowded is taken when all are. Running boxes come first, and paused ones only
+ * when each of those loses over half its CPU. A lease that settles for a crowded running box also
+ * starts waking a paused one, so that later leases find the running boxes spread over the machines.
+ * A slot without a box comes last, as the others still have their checkouts and installs. A full box
+ * is replaced when nobody uses it and skipped otherwise. A box that is still pausing or does not
+ * answer is taken only when no other slot is free, because waking its slot can take minutes or
+ * replace it. With every slot taken, shares the one with the fewest runs whose box has space.
+ * Undefined when no box has any.
  */
 export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): Promise<ClaimedSlot | undefined> {
   const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
   const slots = Array.from({ length: config.OSBOX_MAX_POOL }, (_, i): SlotNumber => i + 1);
+  const runsOn = (slot: SlotNumber) => Number(isHeld(poolLockPath(cacheDir, prefix, slot))) + countSharers(cacheDir, prefix, slot);
   const skip = (slot: SlotNumber, { id, freeMb, busy }: FullBox) =>
     logEvent(cacheDir, { kind: "full", slot, id, freeMb, busy, action: "skipped" });
 
-  let pausing: ClaimedSlot | undefined;
+  let silent: ClaimedSlot | undefined;
+  let crowded: (ClaimedSlot & { steal: number }) | undefined;
+  let tries = 0;
+  const awake = await boxes.awake(config);
+  const asleep = (slot: SlotNumber) => awake !== undefined && !awake.has(slot);
+  const queue = slots.toSorted((a, b) => Number(asleep(a)) - Number(asleep(b)));
+  const missing = new Set<SlotNumber>();
   const take = (claimed: ClaimedSlot): ClaimedSlot => {
-    pausing?.lease.release();
+    for (const other of [silent, crowded]) if (other !== claimed) other?.lease.release();
     return claimed;
   };
-  for (const slot of slots) {
+  for (const slot of queue) {
+    if (tries === config.OSBOX_CPU_TRIES) break;
+    if (crowded && crowded.steal <= WAKE_STEAL && asleep(slot)) {
+      const paused = queue.find((each) => asleep(each) && readSlotState(cacheDir, slotNameOf(prefix, each)));
+      if (paused) boxes.wake(paused);
+      break;
+    }
     const lease = tryAcquireLease(poolLockPath(cacheDir, prefix, slot));
     if (!lease) continue;
     if (countSharers(cacheDir, prefix, slot) === 0) {
@@ -62,18 +106,36 @@ export async function claimPoolSlot(config: Config, boxes: Boxes = liveBoxes): P
       if (room.kind === "full") {
         if (room.busy) skip(slot, room);
         else if (await boxes.replace(config, slot, room)) return take({ slot, dedicated: true, lease });
-      } else if (room.kind !== "pausing") {
-        return take({ slot, dedicated: true, lease, freeMb: freeMbOf(room) });
-      } else if (!pausing) {
-        pausing = { slot, dedicated: true, lease };
+      } else if (room.kind === "none" && !missing.has(slot)) {
+        missing.add(slot);
+        queue.push(slot);
+      } else if (room.kind !== "pausing" && room.kind !== "unknown") {
+        const claimed: ClaimedSlot = { slot, dedicated: true, lease, freeMb: freeMbOf(room) };
+        if (config.OSBOX_CPU_TRIES === 1) return take(claimed);
+        tries++;
+        const mine = [slot, crowded?.slot, silent?.slot];
+        const busy = slots.filter((other) => !mine.includes(other) && runsOn(other) > 0);
+        const steal = await boxes.steal(config, slot, busy);
+        if (steal === undefined || steal <= CROWDED_STEAL) return take({ ...claimed, steal });
+        logEvent(cacheDir, { kind: "crowded", slot, steal });
+        if (crowded && crowded.steal <= steal) {
+          lease.release();
+        } else {
+          crowded?.lease.release();
+          crowded = { ...claimed, steal };
+        }
+        continue;
+      } else if (!silent) {
+        silent = { slot, dedicated: true, lease };
         continue;
       }
     }
     lease.release();
   }
-  if (pausing) return pausing;
+  if (crowded) return take(crowded);
+  if (silent) return silent;
 
-  const runs = new Map(slots.map((slot) => [slot, Number(isHeld(poolLockPath(cacheDir, prefix, slot))) + countSharers(cacheDir, prefix, slot)]));
+  const runs = new Map(slots.map((slot) => [slot, runsOn(slot)]));
   for (const slot of slots.toSorted((a, b) => runs.get(a)! - runs.get(b)!)) {
     // Under the lock a replacement takes, so the box looked at here is the one the run will use.
     const lease = await withLease(upLockPath(cacheDir, prefix, slot), 120_000, async () => shareSlot(cacheDir, prefix, slot));
@@ -96,9 +158,9 @@ async function claimLogged(
     process.stderr.write(`osbox: every box in the pool is full (under ${config.OSBOX_MIN_FREE_MB} MB free) and in use, so the command did not run\n`);
     return undefined;
   }
-  const { slot, dedicated, freeMb } = claimed;
+  const { slot, dedicated, freeMb, steal } = claimed;
   const start = performance.now();
-  logEvent(config.OSBOX_CACHE_DIR, { kind: "lease", slot, dedicated, freeMb, argv: shortArgv(argv), cwd: process.cwd() });
+  logEvent(config.OSBOX_CACHE_DIR, { kind: "lease", slot, dedicated, freeMb, steal, argv: shortArgv(argv), cwd: process.cwd() });
   let released = false;
   const release = (code: number | null) => {
     if (released) return;

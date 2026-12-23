@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
-import { Sandbox, type SandboxInfo, SandboxNotFoundError, SandboxNotRunningError } from "e2b";
+import { Sandbox, SandboxError, type SandboxInfo, type SandboxListOpts, SandboxNotFoundError, SandboxNotRunningError } from "e2b";
 import * as v from "valibot";
 
 import { logEvent, type OsboxEvent } from "./events.ts";
@@ -154,6 +154,18 @@ export async function extendTimeout(config: Config, slot: SlotNumber): Promise<v
   await Sandbox.setTimeout(cached.id, config.OSBOX_IDLE_MS, { apiKey: resolveApiKey(config), domain: config.E2B_DOMAIN });
 }
 
+/** A paused box answers within 3 s. */
+const ANSWER_MS = 8_000;
+
+/**
+ * Runs a short command in a box, resuming it when paused, and gives up on a box that is too slow.
+ * Under Node the SDK's retries lose its request timeout (e2b 2.68), so this asks once.
+ */
+async function ask(config: Config, id: string, cmd: string): Promise<string> {
+  const sbx = await Sandbox.connect(id, { timeoutMs: config.OSBOX_IDLE_MS, requestTimeoutMs: ANSWER_MS, retries: 0 });
+  return (await sbx.commands.run(cmd, { timeoutMs: ANSWER_MS })).stdout;
+}
+
 /** What a lease learns about a slot's box before it uses it. */
 export type Room =
   /** No box yet, or the provider no longer has it: waking the slot creates a fresh one. */
@@ -163,7 +175,7 @@ export type Room =
   | { kind: "full"; id: string; freeMb: number; busy: boolean }
   /** The provider is still pausing it: it takes no commands for minutes, then is paused or lost. */
   | { kind: "pausing" }
-  /** The box did not answer, so waking the slot decides whether it works. */
+  /** The box did not answer in time, so waking the slot decides whether it works. */
   | { kind: "unknown"; error: string };
 
 export type FullBox = Extract<Room, { kind: "full" }>;
@@ -175,8 +187,11 @@ const MIN_FREE_INODES = 100_000;
  * Prints the box's free kilobytes, its free inodes, and how many commands SSH sessions are running.
  * A command is a child of sshd that is not itself sshd. An idle shared connection has none, and a
  * process whose session ended belongs to init, so neither keeps a full box from being replaced.
+ * After a disk error Linux mounts the disk read-only and df still counts its space, so a home that
+ * can't be written counts as 0.
  */
 export const PROBE = `kb=$(df -Pk / | awk 'NR == 2 { print $4 }')
+[ -w "$HOME" ] || kb=0
 inodes=$(df -Pi / | awk 'NR == 2 { print $4 }')
 busy=$(ps -A -o pid= -o ppid= -o comm= | awk '{ up[$1] = $2; ssh[$1] = $3 ~ /^sshd/ } END { for (p in up) if (!ssh[p] && ssh[up[p]]) n++; print n + 0 }')
 echo "$kb $inodes $busy"`;
@@ -196,9 +211,7 @@ export async function roomOf(config: Config, slot: SlotNumber): Promise<Room> {
   if (!cached) return { kind: "none" };
   try {
     applyApiEnv(config);
-    const sbx = await Sandbox.connect(cached.id, { timeoutMs: config.OSBOX_IDLE_MS, requestTimeoutMs: 20_000 });
-    const { stdout } = await sbx.commands.run(PROBE, { timeoutMs: 10_000 });
-    return parseRoom(cached.id, stdout, config.OSBOX_MIN_FREE_MB);
+    return parseRoom(cached.id, await ask(config, cached.id, PROBE), config.OSBOX_MIN_FREE_MB);
   } catch (error) {
     if (error instanceof SandboxNotFoundError) {
       logEvent(config.OSBOX_CACHE_DIR, { kind: "gone", slot, id: cached.id });
@@ -210,6 +223,48 @@ export async function roomOf(config: Config, slot: SlotNumber): Promise<Room> {
     }
     logEvent(config.OSBOX_CACHE_DIR, { kind: "probe-failed", slot, error: String(error) });
     return { kind: "unknown", error: String(error) };
+  }
+}
+
+/** Keeps every core busy for 0.4 s and prints /proc/stat's CPU line before and after. Needs only a shell. */
+export const BURST = `head -1 /proc/stat
+for i in $(seq "$(nproc)"); do timeout 0.4 sh -c 'while :; do :; done' & done; wait
+head -1 /proc/stat`;
+
+/** The percent of the CPU time between BURST's two lines that the machine gave to other boxes (`steal`). */
+export function parseSteal(out: string): number | undefined {
+  const [before, after] = out.trim().split("\n").map((line) => {
+    // cpu user nice system idle iowait irq softirq steal; the guest columns after them are already in user.
+    const ticks = /^cpu +(\d+(?: \d+){7})/.exec(line)?.[1]?.split(" ").map(Number);
+    return ticks && { steal: ticks[7]!, total: ticks.reduce((sum, each) => sum + each, 0) };
+  });
+  if (!before || !after || after.total <= before.total) return undefined;
+  return Math.round((100 * (after.steal - before.steal)) / (after.total - before.total));
+}
+
+/**
+ * How crowded the machine under the slot's box is. The provider doesn't say which boxes share one,
+ * so this runs the burst in the slot's box and in the `busy` ones at once: if one of them is on the
+ * same machine, the slot's box loses CPU time to it, whatever its job is doing at that moment.
+ * Creates the box when the slot has none. About 0.5 s on a running box.
+ */
+export async function stealOf(config: Config, slot: SlotNumber, busy: readonly SlotNumber[]): Promise<number | undefined> {
+  const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
+  const burst = (id: string) => ask(config, id, BURST);
+  try {
+    applyApiEnv(config);
+    if (!readSlotState(cacheDir, slotNameOf(prefix, slot))) await cmdUp(config, slot);
+    const idOf = (each: SlotNumber) => readSlotState(cacheDir, slotNameOf(prefix, each))?.id;
+    const id = idOf(slot);
+    if (!id) return undefined;
+    const neighbours = busy.flatMap((each) => idOf(each) ?? []);
+    const [out] = await Promise.all([burst(id), ...neighbours.map((each) => burst(each).catch(() => {}))]);
+    const steal = parseSteal(out);
+    if (steal === undefined) logEvent(cacheDir, { kind: "probe-failed", slot, error: `unreadable CPU times: ${out.trim().slice(0, 200)}` });
+    return steal;
+  } catch (error) {
+    logEvent(cacheDir, { kind: "probe-failed", slot, error: String(error) });
+    return undefined;
   }
 }
 
@@ -236,10 +291,22 @@ export async function replaceBox(config: Config, slot: SlotNumber, full: FullBox
   });
 }
 
+/** The pool's slots whose boxes are running, or undefined when the provider doesn't say in time. */
+export async function awakeSlots(config: Config): Promise<ReadonlySet<SlotNumber> | undefined> {
+  const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
+  try {
+    const running = await listLiveSandboxes(config, prefix, { query: { state: ["running"] }, requestTimeoutMs: ANSWER_MS, retries: 0 });
+    const ids = new Set(running.map((box) => box.sandboxId));
+    return new Set(listCachedSlots(cacheDir, prefix).filter((slot) => ids.has(readSlotState(cacheDir, slotNameOf(prefix, slot))?.id ?? "")));
+  } catch {
+    return undefined;
+  }
+}
+
 /** Every osbox box on the account, or only those of `prefix`. */
-async function listLiveSandboxes(config: Config, prefix?: string): Promise<SandboxInfo[]> {
+async function listLiveSandboxes(config: Config, prefix?: string, { query, ...options }: SandboxListOpts = {}): Promise<SandboxInfo[]> {
   applyApiEnv(config);
-  const pages = Sandbox.list({ query: { metadata: { role: ROLE_TAG, ...(prefix && { prefix }) } } });
+  const pages = Sandbox.list({ ...options, query: { ...query, metadata: { role: ROLE_TAG, ...(prefix && { prefix }) } } });
   const all: SandboxInfo[] = [];
   while (pages.hasNext) all.push(...(await pages.nextItems()));
   return all;
@@ -278,6 +345,26 @@ export async function cmdDown(config: Config, target: SlotTarget): Promise<void>
   }
 }
 
+/** OpenScale took up to 11 minutes to pause a box with 7 GB in memory. */
+const PAUSE_MS = 20 * 60_000;
+
+/**
+ * The SDK gives up on a request after 1 minute, or Node does after 5, while the provider goes on
+ * pausing. This then watches the box until it is paused.
+ */
+async function pause(sbx: Sandbox): Promise<void> {
+  const deadline = Date.now() + PAUSE_MS;
+  try {
+    await sbx.pause();
+  } catch (error) {
+    if (error instanceof SandboxError) throw error;
+    while ((await sbx.getInfo()).state !== "paused") {
+      if (Date.now() > deadline) throw error;
+      await new Promise((r) => setTimeout(r, 2_000));
+    }
+  }
+}
+
 export async function cmdPause(config: Config, target: SlotTarget): Promise<void> {
   applyApiEnv(config);
   const slots =
@@ -289,7 +376,7 @@ export async function cmdPause(config: Config, target: SlotTarget): Promise<void
     if (!cached) continue;
     try {
       const sbx = await Sandbox.connect(cached.id);
-      await sbx.betaPause();
+      await pause(sbx);
       process.stderr.write(`paused ${name} (${cached.id})\n`);
       logEvent(config.OSBOX_CACHE_DIR, { kind: "pause", slot, id: cached.id });
     } catch (err) {
