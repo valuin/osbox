@@ -157,6 +157,7 @@ describe("store, leases & pool claiming", () => {
     const replaced: number[] = [];
     return {
       replaced,
+      awake: async () => undefined,
       extend: async () => {},
       room: async (_, slot) => rooms[slot] ?? { kind: "free", freeMb: 20_000 },
       replace: async (_, slot) => {
@@ -245,6 +246,29 @@ describe("store, leases & pool claiming", () => {
     const boxes: Boxes = { ...boxesOf(), steal: async (_, slot) => steals[slot] };
     expect(await claimPoolSlot(pool(3), boxes)).toMatchObject({ slot: 2, dedicated: true, steal: 40 });
     expect(fs.readdirSync(path.join(tmpDir, "locks"))).toEqual(["osbox-2.pool.lock"]);
+  });
+
+  test("running boxes are taken before paused ones", async () => {
+    const boxes: Boxes = { ...boxesOf(), awake: async () => new Set([3, 4]) };
+    const taken: unknown[] = [];
+    for (let i = 0; i < 4; i++) taken.push((await claimPoolSlot(pool(4), boxes))?.slot);
+    expect(taken).toEqual([3, 4, 1, 2]);
+  });
+
+  test("a paused box is woken only when every running one loses over half its CPU", async () => {
+    const looked: number[] = [];
+    const boxes = (steals: Record<number, number>): Boxes => ({
+      ...boxesOf(),
+      awake: async () => new Set([2, 3]),
+      steal: async (_, slot) => (looked.push(slot), steals[slot]),
+    });
+    const crowded = await claimPoolSlot(pool(4), boxes({ 1: 0, 2: 50, 3: 45, 4: 0 }));
+    expect(crowded).toMatchObject({ slot: 3, dedicated: true, steal: 45 });
+    expect(looked.splice(0)).toEqual([2, 3]);
+    crowded!.lease.release();
+    expect(await claimPoolSlot(pool(4), boxes({ 1: 0, 2: 80, 3: 51, 4: 0 }))).toMatchObject({ slot: 1, dedicated: true, steal: 0 });
+    expect(looked).toEqual([2, 3, 1]);
+    expect(fs.readdirSync(path.join(tmpDir, "locks"))).toEqual(["osbox-1.pool.lock"]);
   });
 
   test("a lease measures at most OSBOX_CPU_TRIES boxes, and none when that is 1", async () => {
@@ -416,6 +440,25 @@ describe("provider calls", () => {
       },
     ), 60_000);
 
+  test.each([
+    ["takes a running box before a paused one", 200, "osbox-2\n"],
+    ["takes boxes in order when the provider doesn't say which run", 500, "osbox-1\n"],
+  ])("a lease %s", (_, status, taken) =>
+    withProvider(
+      (_, url) => {
+        if (url.pathname.startsWith("/process.Process/")) return ran("20000000 900000 0\n");
+        if (!url.pathname.endsWith("/sandboxes")) return { body: box(url.pathname.split("/")[2]!, "osbox", "1") };
+        const mine = decodeURIComponent(url.searchParams.get("metadata") ?? "").includes("prefix=osbox");
+        return { status, body: mine && url.searchParams.get("state") === "running" ? [box("awake", "osbox", "2")] : [] };
+      },
+      async (run, cacheDir) => {
+        fs.writeFileSync(path.join(cacheDir, "ssh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        writeSlotState(cacheDir, "osbox-1", { id: "asleep", host: "h", slot: 1, updatedAt: 1 });
+        writeSlotState(cacheDir, "osbox-2", { id: "awake", host: "h", slot: 2, updatedAt: 1 });
+        expect((await run("lease", "--", "sh", "-c", 'echo "$OSBOX_HOST"')).stdout).toBe(taken);
+      },
+    ), 30_000);
+
   test("a box that stopped before it could be resumed is killed once another takes its slot", () => {
     let dir = "";
     return withProvider(
@@ -489,7 +532,7 @@ describe("event log", () => {
     expect(() => logEvent(cacheDir, { kind: "pause", slot: 1, id: "a" })).not.toThrow();
   });
 
-  const boxes: Boxes = { extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false, steal: async () => 0 };
+  const boxes: Boxes = { awake: async () => undefined, extend: async () => {}, room: async () => ({ kind: "none" }), replace: async () => false, steal: async () => 0 };
 
   test("a lease logs its slot, command and how long it held the slot", async () => {
     const cfg = parseConfig({ OSBOX_CACHE_DIR: cacheDir, OSBOX_MAX_POOL: "2" });

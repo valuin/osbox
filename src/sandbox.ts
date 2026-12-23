@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
-import { Sandbox, type SandboxInfo, SandboxNotFoundError, SandboxNotRunningError } from "e2b";
+import { Sandbox, type SandboxInfo, type SandboxListOpts, SandboxNotFoundError, SandboxNotRunningError } from "e2b";
 import * as v from "valibot";
 
 import { logEvent, type OsboxEvent } from "./events.ts";
@@ -291,10 +291,22 @@ export async function replaceBox(config: Config, slot: SlotNumber, full: FullBox
   });
 }
 
+/** The pool's slots whose boxes are running, or undefined when the provider doesn't say in time. */
+export async function awakeSlots(config: Config): Promise<ReadonlySet<SlotNumber> | undefined> {
+  const { OSBOX_CACHE_DIR: cacheDir, OSBOX_HOST_PREFIX: prefix } = config;
+  try {
+    const running = await listLiveSandboxes(config, prefix, { query: { state: ["running"] }, requestTimeoutMs: ANSWER_MS, retries: 0 });
+    const ids = new Set(running.map((box) => box.sandboxId));
+    return new Set(listCachedSlots(cacheDir, prefix).filter((slot) => ids.has(readSlotState(cacheDir, slotNameOf(prefix, slot))?.id ?? "")));
+  } catch {
+    return undefined;
+  }
+}
+
 /** Every osbox box on the account, or only those of `prefix`. */
-async function listLiveSandboxes(config: Config, prefix?: string): Promise<SandboxInfo[]> {
+async function listLiveSandboxes(config: Config, prefix?: string, { query, ...options }: SandboxListOpts = {}): Promise<SandboxInfo[]> {
   applyApiEnv(config);
-  const pages = Sandbox.list({ query: { metadata: { role: ROLE_TAG, ...(prefix && { prefix }) } } });
+  const pages = Sandbox.list({ ...options, query: { ...query, metadata: { role: ROLE_TAG, ...(prefix && { prefix }) } } });
   const all: SandboxInfo[] = [];
   while (pages.hasNext) all.push(...(await pages.nextItems()));
   return all;

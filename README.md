@@ -102,6 +102,7 @@ Before a lease uses a box, it checks that the box has at least `OSBOX_MIN_FREE_M
 A provider can put several boxes on one machine and sell its cores more than once. On OpenScale, four busy 8 vCPU boxes on one machine each got a quarter of their CPU. The API doesn't say which boxes share a machine, so a lease measures it. It keeps every core busy for 0.4 s in the free box and in the boxes other leases hold, all at once, and reads how much CPU time the free box lost.
 
 - A box that loses more than 25% is passed over for the next free one, up to `OSBOX_CPU_TRIES` boxes. If all of them are crowded, the lease takes the one that lost least.
+- Running boxes are looked at first. A paused box is woken only when every running one is in use or loses more than half its CPU, because the first job in a woken box is slow: on OpenScale it took about 65 s longer.
 - The check takes about 0.5 s per box, plus the time to wake or create a box that isn't running. `OSBOX_CPU_TRIES=1` turns it off.
 - It only sees the pool on this computer, so a lease on another computer can still land next to yours.
 
