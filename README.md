@@ -90,7 +90,7 @@ When all `OSBOX_MAX_POOL` slots are held, a new lease doesn't wait. It shares th
 
 ### Full boxes
 
-Before a lease uses a box, it checks that the box has at least `OSBOX_MIN_FREE_MB` of free disk. The check takes about 0.1 s on a running box and wakes a paused one.
+Before a lease uses a box, it checks that the box has at least `OSBOX_MIN_FREE_MB` of free disk. The check takes about 0.1 s on a running box and wakes a paused one. A box whose disk turned read-only after a disk error counts as full, with 0 MB free.
 
 - A full box that nobody uses is killed and replaced with a fresh one. Everything on it is lost.
 - A full box that another run shares, or that is running a command over SSH, is left alone. The lease moves on to the next slot.

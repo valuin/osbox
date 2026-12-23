@@ -187,8 +187,11 @@ const MIN_FREE_INODES = 100_000;
  * Prints the box's free kilobytes, its free inodes, and how many commands SSH sessions are running.
  * A command is a child of sshd that is not itself sshd. An idle shared connection has none, and a
  * process whose session ended belongs to init, so neither keeps a full box from being replaced.
+ * After a disk error Linux mounts the disk read-only and df still counts its space, so a home that
+ * can't be written counts as 0.
  */
 export const PROBE = `kb=$(df -Pk / | awk 'NR == 2 { print $4 }')
+[ -w "$HOME" ] || kb=0
 inodes=$(df -Pi / | awk 'NR == 2 { print $4 }')
 busy=$(ps -A -o pid= -o ppid= -o comm= | awk '{ up[$1] = $2; ssh[$1] = $3 ~ /^sshd/ } END { for (p in up) if (!ssh[p] && ssh[up[p]]) n++; print n + 0 }')
 echo "$kb $inodes $busy"`;

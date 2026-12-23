@@ -294,17 +294,21 @@ describe("store, leases & pool claiming", () => {
     expect(parseSteal("sh: nproc: not found\n")).toBeUndefined();
   });
 
-  test("the probe counts what runs under an SSH session, not idle sessions or what a job left behind", () => {
+  test("the probe counts what runs under an SSH session, and gives a disk that takes no writes no free space", () => {
     const bin = path.join(tmpDir, "bin");
     fs.mkdirSync(bin);
     fs.writeFileSync(path.join(bin, "df"), '#!/bin/sh\necho head\n[ "$1" = -Pk ] && echo "/dev/vda 9 9 5120 1% /" || echo "/dev/vda 9 9 777 1% /"\n', { mode: 0o755 });
-    const probe = (ps: string) => {
+    const probe = (ps: string, home = tmpDir) => {
       fs.writeFileSync(path.join(bin, "ps"), `#!/bin/sh\ncat <<'X'\n${ps}\nX\n`, { mode: 0o755 });
-      return spawnSync("sh", ["-c", PROBE], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } }).stdout;
+      return spawnSync("sh", ["-c", PROBE], { encoding: "utf8", env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` } }).stdout;
     };
     const idle = " 1 0 init\n 10 1 sshd\n 11 10 sshd\n 12 11 sshd\n 20 1 websocat\n 30 1 bun";
     expect(probe(idle)).toBe("5120 777 0\n");
     expect(probe(`${idle}\n 13 12 bash\n 14 13 bun`)).toBe("5120 777 1\n");
+
+    const readOnly = path.join(tmpDir, "read-only");
+    fs.mkdirSync(readOnly, { mode: 0o555 });
+    expect(probe(idle, readOnly)).toBe("0 777 0\n");
   });
 });
 
