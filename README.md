@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/header.png" alt="osbox: pooled SSH devboxes that sleep until you need one" width="100%"></p>
 
-osbox gives you a small pool of SSH devboxes on any E2B-compatible sandbox provider ([OpenScale](https://openscale.so/sandboxes), [E2B](https://e2b.dev)). A box pauses after 5 idle minutes and wakes on the next SSH connection, so on OpenScale a paused box costs nothing.
+osbox gives you a small pool of SSH devboxes on any E2B-compatible sandbox provider ([OpenScale](https://openscale.so/sandboxes), [E2B](https://e2b.dev)). A box pauses after 30 idle minutes and wakes on the next SSH connection, so on OpenScale a paused box costs nothing.
 
 It doesn't know who's calling it. A test runner, an agent or a shell script can claim a box from the pool, use it over plain `ssh`, and hand it back.
 
@@ -136,7 +136,7 @@ jq -c 'select(.kind == "up")' ~/.cache/osbox/events/*.jsonl   # when each box wa
 | `OSBOX_MAX_POOL` | `4` (1 to 32) |
 | `OSBOX_MIN_FREE_MB` | `5000`. A lease skips or replaces a box with less free disk |
 | `OSBOX_CPU_TRIES` | `4` (1 to 32). Free boxes a lease measures to find one with its CPU to itself; `1` turns the check off |
-| `OSBOX_IDLE_MS` | `300000` (5 min before a box pauses) |
+| `OSBOX_IDLE_MS` | `1800000` (30 min before a box pauses). Shorter costs less box time, longer wakes fewer boxes |
 | `OSBOX_CACHE_DIR` | `~/.cache/osbox` |
 | `OSBOX_PLAYWRIGHT` | `playwright@1.65.0`. Comma-separated npm specs whose Chromium the template installs, e.g. `playwright@1.65.0,flashwright@1.64.1-flashwright.12` |
 | `OSBOX_SSH_PUBKEY` | `~/.ssh/osbox.pub`, baked into the template by `rebuild-template` |

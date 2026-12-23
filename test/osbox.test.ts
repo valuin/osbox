@@ -25,7 +25,7 @@ describe("schema & config parsing", () => {
     const cfg = parseConfig({});
     expect(cfg.E2B_DOMAIN).toBe("sandbox.openscale.so");
     expect(cfg.OSBOX_TEMPLATE).toBe("osbox");
-    expect(cfg.OSBOX_IDLE_MS).toBe(300_000);
+    expect(cfg.OSBOX_IDLE_MS).toBe(1_800_000);
     expect(cfg.OSBOX_MAX_POOL).toBe(4);
     expect(cfg.OSBOX_HOST_PREFIX).toBe("osbox");
     expect(cfg.OSBOX_PLAYWRIGHT).toEqual(["playwright@1.65.0"]);
