@@ -88,7 +88,7 @@ jobs:
 | Setting | Default | |
 |---|---|---|
 | `OSBOX_CI_REPOS` | none | Repos to serve, comma separated |
-| `OSBOX_CI_MAX` | `4` | Boxes at once; other jobs wait in GitHub's queue |
+| `OSBOX_CI_MAX` | `2` | Boxes at once; other jobs wait in GitHub's queue. Boxes share CPU, so more of them make every job slower |
 | `OSBOX_CI_TEMPLATE` | `osbox-ci` | |
 
 Jobs wait while `osbox ci` isn't running, and it picks them up when it starts again. A box is deleted after an hour even if its job is still going. Only serve private repos: a job runs whatever its branch says, with root and internet access. The box gets a config that is good for one job, never your GitHub token.

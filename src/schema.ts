@@ -76,8 +76,8 @@ const EnvSchema = v.object({
     ),
     "",
   ),
-  /** CI boxes at once. The provider packs about four of our boxes onto one box's worth of CPU. */
-  OSBOX_CI_MAX: v.optional(PositiveInt(1, 32, "a number of boxes from 1 to 32"), "4"),
+  /** CI boxes at once. Our boxes share CPU: with four busy ones, each loses about half of its share to the others. */
+  OSBOX_CI_MAX: v.optional(PositiveInt(1, 32, "a number of boxes from 1 to 32"), "2"),
   OSBOX_CI_TEMPLATE: v.optional(NonEmpty, "osbox-ci"),
 });
 

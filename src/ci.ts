@@ -142,10 +142,10 @@ async function tick(config: Config): Promise<void> {
   const { stop, start } = plan(new Map(counts), boxes, config.OSBOX_CI_MAX);
   const results = await Promise.allSettled([
     ...stop.map(async (box) => {
+      // GitHub refuses this if it has just given the box a job, which keeps the box. After a job it removes the runner itself.
+      if (box.phase === "waiting") await github(token, "DELETE", `${box.repo}/actions/runners/${box.runner}`);
       await Sandbox.kill(box.id);
       log(`${box.repo}: deleted ${box.id} (${box.phase}, ${Math.round(box.ageMs / 1000)}s)`);
-      // GitHub removes the runner itself once it has run a job.
-      if (box.phase === "waiting") await github(token, "DELETE", `${box.repo}/actions/runners/${box.runner}`);
     }),
     ...start.map((repo) => startBox(config, token, repo)),
   ]);
