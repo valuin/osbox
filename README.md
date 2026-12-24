@@ -61,6 +61,8 @@ Get an API key from your provider's dashboard and put it in `E2B_API_KEY` or in 
 | `osbox down [slot\|all]` | Kills the sandbox. `all` also kills every other sandbox with this `OSBOX_HOST_PREFIX`, including ones another machine started. |
 | `osbox status` | Lists every osbox sandbox on the account, its state, and whether this machine's pool uses it. |
 | `osbox rebuild-template` | Rebuilds the template. |
+| `osbox ci` | Runs GitHub Actions jobs on one-use boxes until stopped. See [CI](#github-actions). |
+| `osbox ci-template` | Builds the CI template from the pool's template. |
 
 A slot is `1` to `32`, or its host name (`osbox-3`).
 
@@ -69,6 +71,27 @@ A slot is `1` to `32`, or its host name (`osbox-3`).
 The template includes PostgreSQL 17 binaries. Run `osbox-test-pg` inside a sandbox to initialize or reuse its private cluster as the job user. It checks server identity and version on `127.0.0.1:55432`. Its fixed fixture credentials are for disposable test data only. The image contains no initialized cluster. Each verification run owns its own database names.
 
 For a canary, use a separate host prefix and one slot. Exercise the frozen private install, a native template clone, isolated server tests, checkpoint generation and a browser test with replay disabled. Keep the previous template and routing until that path passes. Existing sandboxes retain the image they were created from.
+
+## GitHub Actions
+
+`osbox ci` gives each queued job labelled `openscale` a fresh box, registers that box with GitHub as a runner for that one job, and deletes it afterwards. The boxes are separate from the SSH pool.
+
+```yaml
+jobs:
+  test:
+    runs-on: [self-hosted, openscale]
+```
+
+1. Run `osbox ci-template` once, and again after `osbox rebuild-template`. It adds Docker, the Actions runner and `google-chrome` to the pool's template, so `services:` containers and browser tests work as they do on GitHub's own machines.
+2. Run `OSBOX_CI_REPOS=owner/repo,owner/other osbox ci` on a machine that stays on. It uses the GitHub account `gh` is signed in to, which must be an admin of each repo.
+
+| Setting | Default | |
+|---|---|---|
+| `OSBOX_CI_REPOS` | none | Repos to serve, comma separated |
+| `OSBOX_CI_MAX` | `4` | Boxes at once; other jobs wait in GitHub's queue |
+| `OSBOX_CI_TEMPLATE` | `osbox-ci` | |
+
+Jobs wait while `osbox ci` isn't running, and it picks them up when it starts again. A box is deleted after an hour even if its job is still going. Only serve private repos: a job runs whatever its branch says, with root and internet access. The box gets a config that is good for one job, never your GitHub token.
 
 ## Pooling from your own tool
 

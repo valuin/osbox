@@ -1,4 +1,5 @@
 import { rebuildTemplate } from "./build-template.ts";
+import { buildCiTemplate, cmdCi } from "./ci.ts";
 import { cmdExec, cmdLease } from "./pool.ts";
 import { cmdDown, cmdPause, cmdSsh, cmdStatus, cmdUp } from "./sandbox.ts";
 import { parseCli, parseConfig } from "./schema.ts";
@@ -40,6 +41,11 @@ async function main(): Promise<number> {
         return 0;
       case "rebuild-template":
         await rebuildTemplate(config);
+        return 0;
+      case "ci":
+        return await cmdCi(config);
+      case "ci-template":
+        await buildCiTemplate(config);
         return 0;
     }
   } catch (err) {
