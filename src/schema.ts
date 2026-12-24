@@ -67,6 +67,18 @@ const EnvSchema = v.object({
   ),
   /** Optional SSH ControlPath pattern to close on sandbox recreate/down (e.g. /tmp/ssh-%C). */
   OSBOX_SSH_MUX_PATH: v.optional(NonEmpty),
+  /** GitHub repos whose `openscale` jobs `osbox ci` runs, comma separated. */
+  OSBOX_CI_REPOS: v.optional(
+    v.pipe(
+      v.string(),
+      v.transform((s) => s.split(",").map((r) => r.trim()).filter(Boolean)),
+      v.everyItem((r) => /^[\w.-]+\/[\w.-]+$/.test(r), "owner/repo names"),
+    ),
+    "",
+  ),
+  /** CI boxes at once. Our boxes share CPU: with four busy ones, each loses about half of its share to the others. */
+  OSBOX_CI_MAX: v.optional(PositiveInt(1, 32, "a number of boxes from 1 to 32"), "2"),
+  OSBOX_CI_TEMPLATE: v.optional(NonEmpty, "osbox-ci"),
 });
 
 export type Config = v.InferOutput<typeof EnvSchema>;
@@ -155,10 +167,12 @@ export type CliCommand =
   | { kind: "lease"; argv: string[] }
   | { kind: "exec"; argv: string[] }
   | { kind: "route"; target: string }
-  | { kind: "rebuild-template" };
+  | { kind: "rebuild-template" }
+  | { kind: "ci" }
+  | { kind: "ci-template" };
 
 export const USAGE =
-  "usage: osbox up [slot] | down [slot|all] | pause [slot|all] | status | ssh [slot] [cmd...] | lease [--] <cmd...> | exec [--] <remote-cmd...> | route <name|wss://...> | rebuild-template";
+  "usage: osbox up [slot] | down [slot|all] | pause [slot|all] | status | ssh [slot] [cmd...] | lease [--] <cmd...> | exec [--] <remote-cmd...> | route <name|wss://...> | rebuild-template | ci | ci-template";
 
 function stripLeadingDashes(args: readonly string[]): string[] {
   return args[0] === "--" ? args.slice(1) : [...args];
@@ -205,6 +219,10 @@ export function parseCli(argv: readonly string[], prefix: string): CliCommand {
     }
     case "rebuild-template":
       return { kind: "rebuild-template" };
+    case "ci":
+      return { kind: "ci" };
+    case "ci-template":
+      return { kind: "ci-template" };
     default:
       throw new Error(`unknown command ${JSON.stringify(cmd)}\n${USAGE}`);
   }
