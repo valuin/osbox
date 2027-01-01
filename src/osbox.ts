@@ -1,7 +1,7 @@
 import { rebuildTemplate } from "./build-template.ts";
 import { cmdExec, cmdLease } from "./pool.ts";
 import { cmdDown, cmdPause, cmdSsh, cmdStatus, cmdUp } from "./sandbox.ts";
-import { parseCli, parseConfig } from "./schema.ts";
+import { parseCli, parseConfig, USAGE } from "./schema.ts";
 import { runWsProxy } from "./ws-proxy.ts";
 
 async function main(): Promise<number> {
@@ -17,6 +17,9 @@ async function main(): Promise<number> {
 
   try {
     switch (command.kind) {
+      case "help":
+        process.stdout.write(`${USAGE}\n`);
+        return 0;
       case "up":
         await cmdUp(config, command.slot);
         return 0;

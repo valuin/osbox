@@ -97,6 +97,11 @@ Before a lease uses a box, it checks that the box has at least `OSBOX_MIN_FREE_M
 - A box the provider is still pausing takes no commands, sometimes for minutes. The lease skips it, and replaces it only when no other slot is free.
 - If every box is full and in use, the command doesn't run and `osbox lease` exits with 75.
 
+### Boxes that don't answer
+
+- A lease waits up to 8 s for each box. After four that don't answer, it takes the first of them instead of trying the whole pool.
+- When the provider has no room to resume a paused box, `osbox up` tries twice more over 7 s, then fails. The slot keeps its box and everything on it, so a later `up` can resume it.
+
 ### Crowded boxes
 
 A provider can put several boxes on one machine and sell its cores more than once. On OpenScale, four busy 8 vCPU boxes on one machine each got a quarter of their CPU. The API doesn't say which boxes share a machine, so a lease measures it. It keeps every core busy for 0.4 s in the free box and in the boxes other leases hold, all at once, and reads how much CPU time the free box lost.

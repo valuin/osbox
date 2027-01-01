@@ -155,7 +155,8 @@ export type CliCommand =
   | { kind: "lease"; argv: string[] }
   | { kind: "exec"; argv: string[] }
   | { kind: "route"; target: string }
-  | { kind: "rebuild-template" };
+  | { kind: "rebuild-template" }
+  | { kind: "help" };
 
 export const USAGE =
   "usage: osbox up [slot] | down [slot|all] | pause [slot|all] | status | ssh [slot] [cmd...] | lease [--] <cmd...> | exec [--] <remote-cmd...> | route <name|wss://...> | rebuild-template";
@@ -166,6 +167,8 @@ function stripLeadingDashes(args: readonly string[]): string[] {
 
 export function parseCli(argv: readonly string[], prefix: string): CliCommand {
   const [cmd = "status", ...rest] = argv;
+  // Right after a command too: `rebuild-template --help` must not rebuild the template.
+  if (cmd === "help" || [cmd, rest[0]].some((arg) => arg === "--help" || arg === "-h")) return { kind: "help" };
   switch (cmd) {
     case "up":
       return { kind: "up", slot: parseSlotArg(rest[0], prefix) };
