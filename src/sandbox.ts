@@ -3,7 +3,9 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
-import { Sandbox, SandboxError, type SandboxInfo, type SandboxListOpts, SandboxNotFoundError, SandboxNotRunningError } from "e2b";
+import {
+  RateLimitError, Sandbox, SandboxError, type SandboxInfo, type SandboxListOpts, SandboxNotFoundError, SandboxNotRunningError, ServiceBusyError,
+} from "e2b";
 import * as v from "valibot";
 
 import { logEvent, type OsboxEvent } from "./events.ts";
@@ -20,6 +22,8 @@ import {
 
 const ROLE_TAG = "osbox";
 const UP_LOCK_TIMEOUT_MS = 120_000;
+/** How long `up` waits before each further try when the provider has no room to resume a box. */
+const NO_CAPACITY_WAITS_MS = [2_000, 5_000];
 
 function applyApiEnv(config: Config): void {
   process.env.E2B_DOMAIN = config.E2B_DOMAIN;
@@ -89,7 +93,7 @@ function rememberBox(config: Config, slot: SlotNumber, sbx: Sandbox, templateVer
   });
 }
 
-export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
+export async function cmdUp(config: Config, slot: SlotNumber, waits: readonly number[] = NO_CAPACITY_WAITS_MS): Promise<void> {
   const name = slotNameOf(config.OSBOX_HOST_PREFIX, slot);
   const start = performance.now();
   const elapsed = () => Math.round(performance.now() - start);
@@ -110,7 +114,7 @@ export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
 
       let box: { id: string; templateVersion?: string } | undefined;
       let stopped = false;
-      if (cached) {
+      for (let tries = 0; cached && !box; tries++) {
         try {
           stage = "resume";
           const sbx = await Sandbox.connect(cached.id, { timeoutMs: config.OSBOX_IDLE_MS });
@@ -120,9 +124,17 @@ export async function cmdUp(config: Config, slot: SlotNumber): Promise<void> {
         } catch (error) {
           // The slot keeps this box until another takes its place: with the provider out of reach,
           // creating one fails too, and a forgotten box would stay paused with nobody using it.
-          box = undefined;
-          stopped = error instanceof SandboxNotRunningError;
           logEvent(config.OSBOX_CACHE_DIR, { kind: "resume-failed", slot, id: cached.id, error: String(error) });
+          if (error instanceof RateLimitError || error instanceof ServiceBusyError) {
+            // The box is fine, there is just no room for it right now. Creating another can still work,
+            // which would leave this one paused with no slot naming it.
+            const wait = waits[tries];
+            if (wait === undefined) throw new Error(`${name} keeps its box (${cached.id}), which can't be resumed right now: ${error.message}`);
+            await new Promise((r) => setTimeout(r, wait));
+            continue;
+          }
+          stopped = error instanceof SandboxNotRunningError;
+          break;
         }
       }
       const created = !box;

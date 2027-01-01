@@ -1,13 +1,15 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { RateLimitError, Sandbox, ServiceBusyError } from "e2b";
+
 import { logEvent, shortArgv } from "../src/events.ts";
 import { type Boxes, claimPoolSlot, cmdLease, keepAwake, leaseEnvOf, NO_ROOM } from "../src/pool.ts";
-import { parseRoom, parseSteal, PROBE, type Room } from "../src/sandbox.ts";
+import { cmdUp, parseRoom, parseSteal, PROBE, type Room } from "../src/sandbox.ts";
 import { parseCli, parseConfig, resolveApiKey, resolveSshPubKey, slotNameOf } from "../src/schema.ts";
 import {
   listCachedSlots,
@@ -43,6 +45,14 @@ describe("schema & config parsing", () => {
     expect(() => parseConfig({ OSBOX_IDLE_MS: "1000" })).toThrow(/OSBOX_IDLE_MS/);
     expect(() => parseConfig({ OSBOX_PLAYWRIGHT: "playwright; rm -rf /" })).toThrow(/OSBOX_PLAYWRIGHT/);
     expect(() => parseConfig({ OSBOX_PLAYWRIGHT: " , " })).toThrow(/OSBOX_PLAYWRIGHT/);
+  });
+
+  test("help prints usage, also after a command, and a command run in the box keeps its own --help", () => {
+    for (const argv of [["--help"], ["-h"], ["help"], ["rebuild-template", "--help"], ["down", "-h"], ["lease", "--help"]]) {
+      expect(parseCli(argv, "osbox")).toEqual({ kind: "help" });
+    }
+    expect(parseCli(["exec", "--", "node", "--help"], "osbox")).toEqual({ kind: "exec", argv: ["node", "--help"] });
+    expect(parseCli(["ssh", "1", "--help"], "osbox")).toEqual({ kind: "ssh", slot: 1, args: ["--help"] });
   });
 
   test("parses CLI commands into a discriminated union", () => {
@@ -297,6 +307,74 @@ describe("store, leases & pool claiming", () => {
     expect(unmeasured).toMatchObject({ slot: 2, dedicated: true });
     expect(unmeasured?.steal).toBeUndefined();
     expect(boxes.measured).toEqual([1, 2, 3]);
+  });
+
+  test("a lease stops looking after four boxes that don't answer, and takes the first of them", async () => {
+    const config = parseConfig({ OSBOX_CACHE_DIR: tmpDir, OSBOX_MAX_POOL: "32" });
+    const asked: number[] = [];
+    const boxes: Boxes = {
+      ...boxesOf(),
+      room: async (_, slot) => {
+        asked.push(slot);
+        return { kind: "unknown", error: "TimeoutError" };
+      },
+    };
+    const claimed = await claimPoolSlot(config, boxes);
+    expect(claimed?.slot).toBe(1);
+    expect(asked).toEqual([1, 2, 3, 4]);
+    // The boxes it gave up on are free for the next lease.
+    expect((await claimPoolSlot(config, boxesOf()))?.slot).toBe(2);
+  });
+
+  test("a lease still finds the box that answers after three that don't", async () => {
+    const config = parseConfig({ OSBOX_CACHE_DIR: tmpDir, OSBOX_MAX_POOL: "32" });
+    const silent: Room = { kind: "unknown", error: "TimeoutError" };
+    expect((await claimPoolSlot(config, boxesOf({ 1: silent, 2: silent, 3: silent })))?.slot).toBe(4);
+  });
+
+  describe("waking a paused box the provider has no room for", () => {
+    const box = { id: "paused-box", host: "paused.example.com", slot: 1, updatedAt: 1 };
+    let config: ReturnType<typeof parseConfig>;
+    let create: ReturnType<typeof spyOn<typeof Sandbox, "create">>;
+    const oldPath = process.env.PATH;
+
+    beforeEach(() => {
+      const bin = path.join(tmpDir, "bin");
+      fs.mkdirSync(bin);
+      fs.writeFileSync(path.join(bin, "ssh"), "#!/bin/sh\nexit 255\n", { mode: 0o755 });
+      process.env.PATH = `${bin}:${oldPath}`;
+      config = parseConfig({ OSBOX_CACHE_DIR: tmpDir, E2B_API_KEY: "test" });
+      writeSlotState(tmpDir, "osbox-1", box);
+      create = spyOn(Sandbox, "create").mockRejectedValue(new Error("created a box"));
+    });
+    afterEach(() => {
+      process.env.PATH = oldPath;
+      create.mockRestore();
+    });
+
+    for (const refusal of [new RateLimitError("No sandbox capacity is free right now"), new ServiceBusyError("no capacity")]) {
+      test(`${refusal.constructor.name}: asks again, then fails and keeps the box`, async () => {
+        const connect = spyOn(Sandbox, "connect").mockRejectedValue(refusal);
+        try {
+          await expect(cmdUp(config, 1, [0, 0])).rejects.toThrow("osbox-1 keeps its box (paused-box)");
+          expect(connect).toHaveBeenCalledTimes(3);
+          expect(create).not.toHaveBeenCalled();
+          expect(readSlotState(tmpDir, "osbox-1")?.id).toBe("paused-box");
+        } finally {
+          connect.mockRestore();
+        }
+      });
+    }
+
+    test("another error still replaces the box at once", async () => {
+      const connect = spyOn(Sandbox, "connect").mockRejectedValue(new Error("broken"));
+      try {
+        await expect(cmdUp(config, 1, [0, 0])).rejects.toThrow("created a box");
+        expect(connect).toHaveBeenCalledTimes(1);
+      } finally {
+        connect.mockRestore();
+      }
+    });
   });
 
   test("a box whose CPU can't be measured is used as it is", async () => {
